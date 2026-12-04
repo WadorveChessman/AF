@@ -7,10 +7,16 @@ const app = express();
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const HOST = '0.0.0.0';
 
-// Do not expose server or database setup files publicly
-const BLOCKED_FILES = new Set(['/server.js', '/package.json', '/package-lock.json', '/schema.sql', '/metadata.json']);
+// Do not expose server, database migrations, Edge Functions, tests, or dotfiles publicly
+const BLOCKED_FILES = new Set(['/server.js', '/package.json', '/package-lock.json', '/bun.lock', '/schema.sql', '/metadata.json', '/README.md']);
+const BLOCKED_PREFIXES = ['/migrations', '/supabase', '/tests'];
 app.use((req, res, next) => {
-  if (BLOCKED_FILES.has(req.path)) {
+  const p = req.path || '';
+  if (
+    BLOCKED_FILES.has(p) ||
+    BLOCKED_PREFIXES.some(prefix => p === prefix || p.startsWith(prefix + '/')) ||
+    p.split('/').some(seg => seg.startsWith('.') && seg.length > 1)
+  ) {
     return res.status(404).send('Not found');
   }
   next();

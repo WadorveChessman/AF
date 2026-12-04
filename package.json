@@ -1,13 +1,14 @@
 {
   "name": "ayifin-ayiti-finans",
-  "version": "4.2.0",
+  "version": "8.0.0",
   "private": true,
-  "description": "AYIFIN — Ayiti Finans, application de microfinance multi-entreprise",
+  "description": "AYIFIN 8.0 — Ayiti Finans, plateforme de microfinance multi-entreprise",
   "scripts": {
     "dev": "node server.js",
     "start": "node server.js",
-    "build": "node --check server.js && node --check app.js && node --check supabase.js && node --check sw.js",
-    "lint": "node --check server.js && node --check app.js && node --check supabase.js && node --check sw.js"
+    "test": "node --test tests/ayifin.test.mjs",
+    "lint": "node --check server.js && node --check sw.js && for f in js/*.js tests/*.mjs; do node --check \"$f\" || exit 1; done",
+    "build": "npm run lint && npm test"
   },
   "dependencies": {
     "express": "^4.21.2"

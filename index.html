@@ -4,11 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 
-  <title>AYIFIN — Ayiti Finans</title>
-  <meta name="description" content="Application de microfinance multi-entreprise (clients, comptes, épargne, prêts, échéances et rapports).">
-  <meta property="og:title" content="AYIFIN — Ayiti Finans">
-  <meta property="og:description" content="Application de microfinance multi-entreprise (clients, comptes, épargne, prêts, échéances et rapports).">
-  <meta name="theme-color" content="#0b1f4b">
+  <title>AYIFIN 8.0 — Ayiti Finans</title>
+  <meta name="description" content="Plateforme professionnelle de microfinance multi-entreprise : épargne, crédits, documents imprimables et mode hors ligne.">
+  <meta property="og:title" content="AYIFIN 8.0 — Ayiti Finans">
+  <meta property="og:description" content="Plateforme professionnelle de microfinance multi-entreprise : épargne, crédits, documents imprimables et mode hors ligne.">
+  <meta name="theme-color" content="#0b2559">
   <meta name="robots" content="noindex">
 
   <link rel="manifest" href="./manifest.json">
@@ -26,16 +26,27 @@
   <div id="app"></div>
   <div id="modal" hidden></div>
   <div id="toast" role="status" aria-live="polite"></div>
+  <div id="print-root" aria-hidden="true"></div>
 
   <!-- Supabase SDK -->
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-  <script src="./supabase.js"></script>
-  <script src="./app.js"></script>
+  <script type="module" src="./js/main.js"></script>
 
   <script>
     if ("serviceWorker" in navigator) {
       window.addEventListener("load", () => {
         navigator.serviceWorker.register("./sw.js")
+          .then((reg) => {
+            reg.addEventListener("updatefound", () => {
+              const nw = reg.installing;
+              if (!nw) return;
+              nw.addEventListener("statechange", () => {
+                if (nw.state === "installed" && navigator.serviceWorker.controller) {
+                  nw.postMessage({ type: "SKIP_WAITING" });
+                }
+              });
+            });
+          })
           .catch((error) => console.warn("Service Worker:", error));
       });
     }
