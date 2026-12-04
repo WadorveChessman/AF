@@ -1,3 +1,12 @@
+import {
+  CLIENT_STATUSES,
+  detectMissingColumn,
+  EMERGENCY_COLUMNS,
+  EMERGENCY_RELATIONS,
+  getEmergencyContactInfo,
+  OPTIONAL_V8_CLIENT_COLUMNS,
+  validateAndBuildClientPayload,
+} from './clients-validation.js';
 import { buildAccountDocument, buildClientDocument, buildLoanDocument, buildReceiptDocument, openDocPreview } from './documents.js';
 import { buildAmortization, computeImputation, hasPermission, r2, ROLE_LBL, ROLES, simul, SYM, T3 } from './finance.js';
 import { idbClearNamespace, idbGetLatestSnapshot, idbLoadSnapshot, idbSaveSnapshot, makeNamespace } from './offline-db.js';
@@ -14,7 +23,7 @@ import {
 } from './sync-engine.js';
 import {
   $, applyEnterpriseBranding, closeM, confirmDialog, errMsg, esc, fd, ico, iso,
-  logoHtml, modal, promptDialog, setCurrency, statutBadge, theme, today, toast, money,
+  logoHtml, modal, promptDialog, setCurrency, statutBadge, theme, today, toast, money, uuid,
 } from './utils.js';
 import { renderAccountDetailView, renderAccountsView, renderOperationsView } from './views-accounts.js';
 import {
@@ -35,7 +44,7 @@ const EMPTY = () => ({
 
 let db = EMPTY();
 let SA = { entreprises: [], users: [], audit: [] };
-const F = { q: '', pstatut: 'Tous', uq: '', dPreset: 'all', dStart: '', dEnd: '' };
+const F = { q: '', cstatut: 'Tous', pstatut: 'Tous', uq: '', dPreset: 'all', dStart: '', dEnd: '' };
 let rt = null;
 let offlineBootCandidate = null;
 const syncState = createSyncState();
@@ -283,7 +292,9 @@ function openGlobalSearch() {
   const run = () => {
     const q = (input.value || '').trim().toLowerCase();
     if (!q) { res.innerHTML = '<small>Saisissez au moins 2 caractères pour rechercher dans les clients, comptes, prêts et transactions.</small>'; return; }
-    const cls = db.clients.filter(c => [c.nom_complet, c.nif_cin, c.telephone, c.numero_client].some(v => String(v || '').toLowerCase().includes(q))).slice(0, 6);
+    const cls = db.clients.filter(c => [
+      c.nom_complet, c.nif_cin, c.telephone, c.numero_client, c.contact_urgence_nom, c.contact_urgence_telephone,
+    ].some(v => String(v || '').toLowerCase().includes(q))).slice(0, 6);
     const cps = db.comptes.filter(c => String(c.numero_compte_interne || '').toLowerCase().includes(q)).slice(0, 6);
     const prs = db.prets.filter(p => String(p.numero_pret || '').toLowerCase().includes(q)).slice(0, 6);
     const trxs = db.transactions.filter(t => [t.type_transaction, t.description, t.id].some(v => String(v || '').toLowerCase().includes(q))).slice(0, 5);
@@ -331,51 +342,85 @@ const SUB = {
     await initSession();
   },
   async fclient(_f, d) {
-    if (!hasPermission(role(), 'client.create')) throw new Error('Action non autorisée pour votre rôle.');
     const id = d.client_id || '';
-    const basePayload = {
-      nom_complet: d.nom_complet.trim(),
-      nif_cin: d.nif_cin.trim(),
-      telephone: d.telephone.trim(),
-      email: d.email || null,
-      adresse: d.adresse || null,
-      ville: d.ville || null,
-      date_naissance: d.date_naissance || null,
-      sexe: d.sexe || 'N',
-      profession: d.profession || null,
-    };
-    const v8Extras = {
-      numero_client: d.numero_client?.trim() || null,
-      employeur: d.employeur?.trim() || null,
-      personne_reference: d.personne_reference?.trim() || null,
-      contact_urgence: d.contact_urgence?.trim() || null,
-    };
+    const perm = id ? 'client.update' : 'client.create';
+    if (!hasPermission(role(), perm)) throw new Error('Action non autorisée pour votre rôle.');
+
+    const existing = id ? db.clients.find(x => x.id === id) : null;
+    if (id && !existing) throw new Error('Client introuvable.');
+
+    const { basePayload, emergencyPayload, optionalExtras } = validateAndBuildClientPayload(d, {
+      existingClients: db.clients,
+      editingClientId: id,
+      existingClient: existing,
+      todayIso: today(),
+      requireEmergencyContact: true,
+    });
+
+    const fullPayload = { ...basePayload, ...emergencyPayload, ...optionalExtras };
 
     if (!syncState.online) {
+      const localId = id || ('local-' + uuid());
+      const offlinePayload = id
+        ? { ...fullPayload, client_id: id, expected_updated_at: d.expected_updated_at || existing?.updated_at || existing?.created_at || '' }
+        : { ...fullPayload, local_temp_id: localId };
+
       await enqueueOfflineOp(syncState, {
         entId: db.entreprise.id,
         userId: db.user.id,
         type: id ? 'CLIENT_UPDATE' : 'CLIENT_CREATE',
-        payload: id ? { ...basePayload, client_id: id } : basePayload,
+        payload: offlinePayload,
         summary: `${id ? 'Modification' : 'Création'} client : ${basePayload.nom_complet}`,
       });
-      toast('Client enregistré en file hors ligne (en attente de confirmation serveur).');
+
+      // Mise à jour optimiste du cache local pour consultation/impression immédiate hors ligne
+      if (id && existing) {
+        Object.assign(existing, fullPayload, { is_local_offline: true, updated_at: new Date().toISOString() });
+      } else {
+        db.clients.push({
+          id: localId,
+          entreprise_id: db.entreprise.id,
+          ...fullPayload,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+          is_local_offline: true,
+        });
+      }
+      await saveLocalCache();
+      toast('Dossier client enregistré en file hors ligne (en attente de confirmation serveur).');
       closeM();
       render();
       return;
     }
 
-    // Tente avec champs enrichis v8, puis repli gracieux sur colonnes v4.2 si migration 002 non encore appliquée
-    let res = await (id
-      ? sb.from('clients').update({ ...basePayload, ...v8Extras }).eq('id', id)
-      : sb.from('clients').insert({ ...basePayload, ...v8Extras, entreprise_id: db.entreprise.id }));
-    if (res.error && /column .* does not exist/i.test(res.error.message || '')) {
-      res = await (id
-        ? sb.from('clients').update(basePayload).eq('id', id)
-        : sb.from('clients').insert({ ...basePayload, entreprise_id: db.entreprise.id }));
+    const sendPayload = { ...fullPayload };
+    const optionalSet = new Set(OPTIONAL_V8_CLIENT_COLUMNS);
+    const emergencySet = new Set(EMERGENCY_COLUMNS);
+    let savedOk = false;
+
+    for (let i = 0; i <= optionalSet.size; i++) {
+      const res = await (id
+        ? sb.from('clients').update(sendPayload).eq('id', id)
+        : sb.from('clients').insert({ ...sendPayload, entreprise_id: db.entreprise.id }));
+
+      if (!res.error) {
+        savedOk = true;
+        break;
+      }
+
+      const missing = detectMissingColumn(res.error);
+      if (missing && emergencySet.has(missing)) {
+        throw new Error(`La colonne « ${missing} » du contact d'urgence est absente de votre base Supabase. Exécutez d'abord migrations/006_client_emergency_contact.sql dans Supabase SQL Editor.`);
+      }
+      if (missing && optionalSet.has(missing) && Object.prototype.hasOwnProperty.call(sendPayload, missing)) {
+        delete sendPayload[missing];
+        continue;
+      }
+      throw res.error;
     }
-    if (res.error) throw res.error;
-    toast('Client enregistré.');
+
+    if (!savedOk) throw new Error('Échec de l\'enregistrement du client.');
+    toast('Dossier client enregistré.');
     closeM();
     await refresh();
     render();
@@ -787,26 +832,67 @@ const ACT = {
   chpw() { ACT.newpw(); },
 
   cform(id) {
-    if (!hasPermission(role(), 'client.create')) throw new Error('Action non autorisée pour votre rôle.');
+    const perm = id ? 'client.update' : 'client.create';
+    if (!hasPermission(role(), perm)) throw new Error('Action non autorisée pour votre rôle.');
     const c = db.clients.find(x => x.id === id) || {};
-    modal(`<h2>${id ? 'Modifier le client' : 'Nouveau client'}</h2><form id="fclient" class="form">
-      <input type="hidden" name="client_id" value="${esc(id || '')}">
-      <div class="form-grid">
-        <label>Nom complet *<input name="nom_complet" required value="${esc(c.nom_complet || '')}"></label>
-        <label>Code client<input name="numero_client" value="${esc(c.numero_client || '')}" placeholder="Optionnel"></label>
-        <label>NIF / CIN *<input name="nif_cin" required value="${esc(c.nif_cin || '')}"></label>
-        <label>Téléphone *<input name="telephone" required value="${esc(c.telephone || '')}"></label>
-        <label>Email<input name="email" type="email" value="${esc(c.email || '')}"></label>
-        <label>Date de naissance<input name="date_naissance" type="date" value="${esc(c.date_naissance || '')}"></label>
-        <label>Sexe<select name="sexe">${[['M', 'M'], ['F', 'F'], ['O', 'Autre'], ['N', 'Non précisé']].map(([v, l]) => `<option value="${v}" ${(c.sexe || 'N') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
-        <label>Ville<input name="ville" value="${esc(c.ville || '')}"></label>
-        <label>Profession<input name="profession" value="${esc(c.profession || '')}"></label>
-        <label>Employeur<input name="employeur" value="${esc(c.employeur || '')}"></label>
-        <label>Personne de référence<input name="personne_reference" value="${esc(c.personne_reference || '')}"></label>
-        <label>Contact d'urgence<input name="contact_urgence" value="${esc(c.contact_urgence || '')}"></label>
-      </div>
-      <label>Adresse complète<input name="adresse" value="${esc(c.adresse || '')}"></label>
-      <button class="btn big">Enregistrer</button>${cancelBtn}</form>`, true);
+    const urg = getEmergencyContactInfo(c);
+    const relationOpts = `<option value="">— Sélectionner le lien —</option>`
+      + EMERGENCY_RELATIONS.map(rel => `<option value="${esc(rel)}" ${urg.lien === rel ? 'selected' : ''}>${esc(rel.charAt(0).toUpperCase() + rel.slice(1))}</option>`).join('');
+    const statusOpts = CLIENT_STATUSES.map(st => `<option value="${st}" ${(c.statut || 'ACTIF') === st ? 'selected' : ''}>${st}</option>`).join('');
+
+    modal(`<h2>${id ? 'Modifier le dossier client' : 'Nouveau dossier client'}</h2>
+      <form id="fclient" class="form">
+        <input type="hidden" name="client_id" value="${esc(id || '')}">
+        <input type="hidden" name="expected_updated_at" value="${esc(c.updated_at || c.created_at || '')}">
+
+        <h3>Informations personnelles</h3>
+        <div class="form-grid">
+          <label>Nom complet *<input name="nom_complet" required minlength="2" value="${esc(c.nom_complet || '')}"></label>
+          <label>Code client<input name="numero_client" value="${esc(c.numero_client || '')}" placeholder="Optionnel"></label>
+          <label>NIF / CIN *<input name="nif_cin" required minlength="3" value="${esc(c.nif_cin || '')}"></label>
+          <label>Téléphone personnel *<input name="telephone" type="tel" required value="${esc(c.telephone || '')}" placeholder="Ex: +509 3700 0000"></label>
+          <label>Email<input name="email" type="email" value="${esc(c.email || '')}"></label>
+          <label>Date de naissance<input name="date_naissance" type="date" max="${today()}" value="${esc(c.date_naissance || '')}"></label>
+          <label>Sexe<select name="sexe">${[['M', 'Masculin'], ['F', 'Féminin'], ['O', 'Autre'], ['N', 'Non précisé']].map(([v, l]) => `<option value="${v}" ${(c.sexe || 'N') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+          <label>Statut du client<select name="statut">${statusOpts}</select></label>
+          <label>Ville<input name="ville" value="${esc(c.ville || '')}"></label>
+          <label>Profession<input name="profession" value="${esc(c.profession || '')}"></label>
+          <label>Employeur<input name="employeur" value="${esc(c.employeur || '')}"></label>
+          <label>Personne de référence<input name="personne_reference" value="${esc(c.personne_reference || '')}"></label>
+        </div>
+        <label>Adresse complète<input name="adresse" value="${esc(c.adresse || '')}"></label>
+
+        <fieldset class="emergency-fieldset">
+          <legend>CONTACT D'URGENCE</legend>
+          ${id && !urg.isComplete ? '<div class="alert warning" style="margin-bottom:10px">Veuillez renseigner ou compléter le contact d\'urgence (distinct du téléphone personnel du client).</div>' : ''}
+          <div class="form-grid">
+            <label>Nom complet du contact d'urgence *
+              <input name="contact_urgence_nom" required minlength="2" value="${esc(urg.nom)}" placeholder="Nom et prénom du contact">
+            </label>
+            <label>Lien avec le client *
+              <select name="contact_urgence_lien" required>${relationOpts}</select>
+            </label>
+            <label>Téléphone principal du contact *
+              <input name="contact_urgence_telephone" type="tel" required value="${esc(urg.telephone)}" placeholder="Différent du téléphone du client">
+            </label>
+            <label>Téléphone secondaire (facultatif)
+              <input name="contact_urgence_telephone_secondaire" type="tel" value="${esc(urg.telephone_secondaire)}">
+            </label>
+          </div>
+          <label style="margin-top:10px">Adresse du contact (facultative)
+            <input name="contact_urgence_adresse" value="${esc(urg.adresse)}">
+          </label>
+          <label style="margin-top:10px">Remarque complémentaire (facultative)
+            <textarea name="contact_urgence_note" rows="2" placeholder="Précisions utiles (horaires joignables, etc.)">${esc(urg.note)}</textarea>
+          </label>
+          <label class="check-row" style="margin-top:10px">
+            <input type="checkbox" name="contact_urgence_consentement" ${urg.consentement ? 'checked' : ''}>
+            <span>Le contact d'urgence a autorisé le client à communiquer ses coordonnées à l'établissement.</span>
+          </label>
+        </fieldset>
+
+        <button class="btn big">Enregistrer le dossier</button>${cancelBtn}
+      </form>`, true);
   },
 
   async delc(id) {
@@ -1445,9 +1531,9 @@ document.addEventListener('input', e => {
   } else if (n === 'dStart' || n === 'dEnd') {
     F.dPreset = 'custom';
     render();
-  } else if (n === 'q' && $('#clist')) {
+  } else if ((n === 'q' || n === 'cstatut') && $('#clist')) {
     $('#clist').innerHTML = renderClientsList(db, F);
-  } else if (n === 'q' || n === 'uq' || n === 'pstatut') {
+  } else if (n === 'q' || n === 'cstatut' || n === 'uq' || n === 'pstatut') {
     render();
   }
 });

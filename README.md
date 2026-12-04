@@ -11,6 +11,7 @@ Développée et dirigée par **ING. Worvensky-Wadson PIERRE**.
 - **Aperçu Google AI Studio / Node.js** : `server.js` (Express sur le port `3000`) sert uniquement les fichiers statiques en environnement local/preview et n'est pas nécessaire sur GitHub Pages.
 - **Modules JavaScript (`./js/`)** :
   - `finance.js` : calculs financiers purs (intérêt simple, amortissement, imputation intérêts avant capital, caisse, PAR 30/60/90 sans double comptabilisation, matrice des permissions).
+  - `clients-validation.js` : validation, normalisation, contrôle de doublons et séparation stricte entre téléphone personnel et contact d'urgence du client.
   - `utils.js` : formatage, exports CSV/Excel, modales de confirmation/saisie, branding dynamique par entreprise.
   - `supabase-client.js` : connecteur Supabase Auth/RPC/Storage/Realtime, URLs signées privées et gestion gracieuse des tables v8.
   - `offline-db.js` : base locale **IndexedDB** strictement cloisonnée par `entreprise_id::user_id` (sans mots de passe ni clés secrètes).
@@ -54,6 +55,7 @@ Exécutez les migrations progressives dans **Supabase → SQL Editor**, dans l'o
 3. `migrations/003_documents_and_private_storage.sql` — Crée le bucket privé `client-docs` (URLs signées temporaires) et la table `client_documents`.
 4. `migrations/004_caisse_clotures_and_frais.sql` — Crée la table immuable `clotures_caisse`.
 5. `migrations/005_offline_idempotency_and_agences.sql` — Ajoute le suivi d'idempotence hors ligne et le module optionnel `agences`.
+6. `migrations/006_client_emergency_contact.sql` — Ajoute les colonnes structurées du contact d'urgence (`contact_urgence_nom`, `lien`, `telephone`, `telephone_secondaire`, `adresse`, `note`, `consentement`), `statut`, le trigger de validation `clients_sanitize` et la rétrocompatibilité des anciennes fiches.
 
 ### Déploiement optionnel de l'Edge Function `admin-create-user`
 ```bash

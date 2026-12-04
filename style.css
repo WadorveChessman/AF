@@ -1091,6 +1091,93 @@ td.num, th.num {
   background: linear-gradient(135deg, #ffffff 65%, #eef3fb 100%);
 }
 
+.doc-emergency {
+  border-left: 4px solid #0b2559;
+  background: #f1f5f9;
+}
+
+.dossier-section {
+  background: var(--sf);
+  border: 1px solid var(--bd);
+  border-radius: var(--r);
+  padding: 16px;
+  margin-bottom: 14px;
+  box-shadow: var(--sh);
+}
+
+.dossier-section-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--bd);
+  padding-bottom: 8px;
+  margin-bottom: 12px;
+}
+
+.dossier-section-head h2, .dossier-section-head h3 {
+  margin: 0;
+  font-size: 1rem;
+  color: var(--pr);
+}
+
+.info-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px 16px;
+  font-size: 0.88rem;
+}
+
+.info-item small {
+  display: block;
+  font-size: 0.74rem;
+  color: var(--mu);
+  margin-bottom: 2px;
+}
+
+.info-item b, .info-item span {
+  word-break: break-word;
+}
+
+.emergency-fieldset {
+  border: 1px solid var(--bd);
+  border-left: 4px solid var(--pr);
+  border-radius: 12px;
+  padding: 14px;
+  background: var(--sf2);
+  margin: 4px 0;
+}
+
+.emergency-fieldset legend {
+  font-weight: 800;
+  font-size: 0.84rem;
+  letter-spacing: 0.04em;
+  color: var(--pr);
+  padding: 0 8px;
+}
+
+.check-row {
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--bd);
+  border-radius: 10px;
+  background: var(--sf);
+  color: var(--tx);
+  cursor: pointer;
+}
+
+.check-row input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  min-height: 18px;
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
 #print-root {
   display: none;
 }

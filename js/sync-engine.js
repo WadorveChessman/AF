@@ -1,4 +1,10 @@
 import {
+  detectMissingColumn,
+  EMERGENCY_COLUMNS,
+  normalizePhoneDigits,
+  OPTIONAL_V8_CLIENT_COLUMNS,
+} from './clients-validation.js';
+import {
   idbAddSyncLog,
   idbDeleteOutbox,
   idbListOutbox,
@@ -110,6 +116,29 @@ export async function enqueueOfflineOp(syncState, { entId, userId, type, payload
   return op;
 }
 
+async function saveClientWithOptionalRetry(clientId, entrepriseId, fields) {
+  const payload = { ...fields };
+  const optionalSet = new Set(OPTIONAL_V8_CLIENT_COLUMNS);
+  const emergencySet = new Set(EMERGENCY_COLUMNS);
+
+  for (let i = 0; i <= optionalSet.size; i++) {
+    const res = clientId
+      ? await sb.from('clients').update(payload).eq('id', clientId).select('id').single()
+      : await sb.from('clients').insert({ ...payload, entreprise_id: entrepriseId }).select('id').single();
+    if (!res.error) return res.data?.id || clientId;
+    const missing = detectMissingColumn(res.error);
+    if (missing && emergencySet.has(missing)) {
+      throw new Error(`La colonne « ${missing} » du contact d'urgence est absente de Supabase. Exécutez migrations/006_client_emergency_contact.sql.`);
+    }
+    if (missing && optionalSet.has(missing) && Object.prototype.hasOwnProperty.call(payload, missing)) {
+      delete payload[missing];
+      continue;
+    }
+    throw res.error;
+  }
+  return clientId;
+}
+
 // Exécute une opération en file avec vérification idempotente et détection de conflit
 async function executeQueuedOp(op, dbSnapshot) {
   const tag = `[OFFLINE:${op.uuid.slice(0, 8)}]`;
@@ -123,34 +152,38 @@ async function executeQueuedOp(op, dbSnapshot) {
   }
 
   if (op.type === 'CLIENT_CREATE') {
+    const pDigits = normalizePhoneDigits(p.telephone);
     const dup = (dbSnapshot.clients || []).find(
-      c => c.nif_cin === p.nif_cin || c.telephone === p.telephone
+      c => !c.is_local_offline && (
+        String(c.nif_cin || '').trim().toLowerCase() === String(p.nif_cin || '').trim().toLowerCase()
+        || (pDigits && normalizePhoneDigits(c.telephone) === pDigits)
+      )
     );
     if (dup) {
       const err = new Error(`Conflit : un client existe déjà avec ce NIF/CIN ou téléphone (${dup.nom_complet}).`);
       err.isConflict = true;
       throw err;
     }
-    const { data, error } = await sb.from('clients').insert({ ...p, entreprise_id: op.entreprise_id }).select('id').single();
-    if (error) throw error;
-    return { serverRef: data?.id || tag };
+    const { local_temp_id, is_local_offline, client_id, expected_updated_at, expected_created_at, ...fields } = p;
+    const serverId = await saveClientWithOptionalRetry('', op.entreprise_id, fields);
+    return { serverRef: serverId || tag };
   }
 
   if (op.type === 'CLIENT_UPDATE') {
-    const cur = (dbSnapshot.clients || []).find(c => c.id === p.client_id);
+    const cur = (dbSnapshot.clients || []).find(c => c.id === p.client_id && !c.is_local_offline);
     if (!cur) {
       const err = new Error('Conflit : client introuvable ou supprimé sur le serveur.');
       err.isConflict = true;
       throw err;
     }
-    if (p.expected_created_at && cur.updated_at && cur.updated_at > p.expected_created_at) {
+    const expectedTs = p.expected_updated_at || p.expected_created_at;
+    if (expectedTs && cur.updated_at && cur.updated_at > expectedTs) {
       const err = new Error('Conflit de version : la fiche client a été modifiée sur le serveur depuis sa mise en cache.');
       err.isConflict = true;
       throw err;
     }
-    const { client_id, expected_created_at, ...fields } = p;
-    const { error } = await sb.from('clients').update(fields).eq('id', client_id);
-    if (error) throw error;
+    const { local_temp_id, is_local_offline, client_id, expected_updated_at, expected_created_at, ...fields } = p;
+    await saveClientWithOptionalRetry(client_id, op.entreprise_id, fields);
     return { serverRef: client_id };
   }
 

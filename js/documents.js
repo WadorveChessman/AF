@@ -1,3 +1,4 @@
+import { formatEmergencyRelation, getEmergencyContactInfo } from './clients-validation.js';
 import { r2 } from './finance.js';
 import { idbSaveRecentDoc, makeNamespace } from './offline-db.js';
 import { $, esc, fd, fdt, money, today, uuid } from './utils.js';
@@ -143,10 +144,28 @@ export function buildClientDocument(kind, clientId, db) {
     <div><strong>Téléphone :</strong> ${esc(c.telephone)}</div>
     <div><strong>Adresse :</strong> ${esc([c.adresse, c.ville].filter(Boolean).join(', ') || '—')}</div>
     <div><strong>Profession :</strong> ${esc(c.profession || '—')}</div>
+    <div><strong>Statut :</strong> ${esc(c.statut || 'ACTIF')}</div>
+    <div><strong>Date d'inscription :</strong> ${fd(c.created_at) || '—'}</div>
   </div></div>`;
 
+  const urg = getEmergencyContactInfo(c);
+  const emergencyBlock = `<h3>Contact d'urgence</h3>
+    <div class="doc-box doc-emergency">
+      ${urg.hasData ? `<div class="doc-grid">
+        <div><strong>Nom complet :</strong> ${esc(urg.nom || '—')}</div>
+        <div><strong>Lien avec le client :</strong> ${esc(formatEmergencyRelation(urg.lien))}</div>
+        <div><strong>Téléphone principal :</strong> ${esc(urg.telephone || '—')}</div>
+        <div><strong>Téléphone secondaire :</strong> ${esc(urg.telephone_secondaire || '—')}</div>
+        <div><strong>Adresse :</strong> ${esc(urg.adresse || '—')}</div>
+        <div><strong>Consentement communiqué :</strong> ${urg.consentement ? 'Oui (autorisé par le contact)' : 'Non confirmé'}</div>
+        ${urg.note ? `<div style="grid-column:1/-1"><strong>Remarque :</strong> ${esc(urg.note)}</div>` : ''}
+      </div>` : '<div><em>Contact d\'urgence non renseigné sur ce dossier.</em></div>'}
+    </div>`;
+
   if (kind === 'fiche') {
-    const html = docHeader(ent, 'Fiche complète du client', refCode(ent, 'CLI'), opName) + clientBlock
+    const html = docHeader(ent, 'Fiche complète du client', refCode(ent, 'CLI'), opName)
+      + clientBlock
+      + emergencyBlock
       + `<h3>Synthèse financière</h3><div class="doc-box"><div class="doc-grid">
         <div><strong>Comptes détenus :</strong> ${comptes.length}</div>
         <div><strong>Épargne totale :</strong> ${money(totalEpargne)}</div>
@@ -165,29 +184,34 @@ export function buildClientDocument(kind, clientId, db) {
   }
 
   if (kind === 'carte') {
+    const cardUrgLine = urg.hasData && urg.telephone
+      ? `<div style="font-size:8.2pt;color:#475569;margin-top:4px;border-top:1px dashed #cbd5e1;padding-top:4px">Urgence : <strong>${esc(urg.nom)}</strong>${urg.lien ? ' (' + esc(urg.lien) + ')' : ''} · ${esc(urg.telephone)}</div>`
+      : '';
     const html = docHeader(ent, 'Carte de membre officielle', refCode(ent, 'CARD'), opName)
       + `<div class="member-card-box">
           <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #cbd5e1;padding-bottom:8px;margin-bottom:10px">
             <strong style="color:#0b2559;font-size:12pt">${esc(ent.nom)}</strong>
-            <span style="font-size:8pt;color:#475569">MEMBRE ACTIF</span>
+            <span style="font-size:8pt;color:#475569">MEMBRE ${esc(c.statut || 'ACTIF')}</span>
           </div>
           <div style="font-size:11pt;font-weight:800;margin-bottom:4px">${esc(c.nom_complet)}</div>
           <div style="font-size:9pt;color:#334155">ID Membre : <strong>${esc(c.numero_client || c.id.slice(0, 8).toUpperCase())}</strong></div>
           <div style="font-size:9pt;color:#334155">NIF / CIN : ${esc(c.nif_cin)} · Tél : ${esc(c.telephone)}</div>
           <div style="font-size:9pt;color:#334155">Inscrit le : ${fd(c.created_at)}</div>
+          ${cardUrgLine}
         </div>`
       + docFooter(ent, true, c.nom_complet);
     return { title: `Carte de membre — ${c.nom_complet}`, html };
   }
 
   if (kind === 'inscription') {
-    const html = docHeader(ent, 'Attestation d\'inscription', refCode(ent, 'INSC'), opName)
+    const html = docHeader(ent, 'Dossier & Attestation d\'inscription', refCode(ent, 'INSC'), opName)
       + `<p>Nous soussignés, <strong>${esc(ent.nom)}</strong>, attestons par la présente que :</p>`
       + clientBlock
+      + emergencyBlock
       + `<p>est régulièrement inscrit(e) dans nos registres en qualité de client(e) / membre depuis le <strong>${fd(c.created_at)}</strong>.</p>`
       + `<p>La présente attestation lui est délivrée pour servir et valoir ce que de droit.</p>`
       + docFooter(ent, true, c.nom_complet);
-    return { title: `Attestation d'inscription — ${c.nom_complet}`, html };
+    return { title: `Dossier d'inscription — ${c.nom_complet}`, html };
   }
 
   if (kind === 'situation' || kind === 'solde_global') {
@@ -410,7 +434,18 @@ export function buildLoanDocument(kind, pretId, db) {
   </div></div>`;
 
   if (kind === 'dossier') {
-    const html = docHeader(ent, 'Dossier de demande de crédit', refCode(ent, 'DEM'), opName) + loanMeta
+    const urg = getEmergencyContactInfo(cl);
+    const urgDossierBlock = urg.hasData
+      ? `<h3>Contact d'urgence du demandeur</h3><div class="doc-box doc-emergency"><div class="doc-grid">
+          <div><strong>Nom complet :</strong> ${esc(urg.nom || '—')}</div>
+          <div><strong>Lien :</strong> ${esc(formatEmergencyRelation(urg.lien))}</div>
+          <div><strong>Téléphone principal :</strong> ${esc(urg.telephone || '—')}</div>
+          <div><strong>Téléphone secondaire :</strong> ${esc(urg.telephone_secondaire || '—')}</div>
+          <div><strong>Adresse :</strong> ${esc(urg.adresse || '—')}</div>
+          <div><strong>Consentement :</strong> ${urg.consentement ? 'Autorisé' : 'Non confirmé'}</div>
+        </div></div>`
+      : '';
+    const html = docHeader(ent, 'Dossier de demande de crédit', refCode(ent, 'DEM'), opName) + loanMeta + urgDossierBlock
       + `<div class="doc-box"><div class="doc-grid">
           <div><strong>Montant demandé :</strong> ${money(p.montant)}</div>
           <div><strong>Taux mensuel :</strong> ${p.taux_interet_mensuel} %</div>
