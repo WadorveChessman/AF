@@ -343,3 +343,166 @@ test('Client search matches emergency contact and documents include emergency co
   const attSolde = buildAccountDocument('solde', 'cp1', db);
   assert.doesNotMatch(attSolde.html, /Ronald Pierre/);
 });
+
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  computeBillingStats,
+  computeOnboardingProgress,
+  computeSaProOverview,
+  detectSecurityFindings,
+  filterAuditLogs,
+  isFeatureFlagActive,
+  paginateList,
+  SA_PRO_MODULES,
+} from '../js/sa-pro-logic.js';
+import { renderSaProView, renderTenantNoticesBanner } from '../js/views-sa-pro.js';
+
+test('SUPERADMIN PRO pure logic computes overview, security findings, billing stats, onboarding, audit filters, pagination, and feature flags', () => {
+  const SA = {
+    entreprises: [
+      { id: 'e1', nom: 'Caisse Sud', actif: true, plan: 'PRO', max_users: 2, date_contrat_fin: '2026-12-20', nb_clients: 10, nb_comptes: 12, epargne: 50000, encours: 20000 },
+      { id: 'e2', nom: 'Micro Nord', actif: true, plan: 'STANDARD', max_users: 1, date_contrat_fin: '2026-11-01', nb_clients: 5, nb_comptes: 5, epargne: 15000, encours: 8000 },
+    ],
+    users: [
+      { id: 'u1', entreprise_id: 'e1', actif: true, role: 'ADMIN', email: 'a@e1.ht' },
+      { id: 'u2', entreprise_id: 'e2', actif: true, role: 'ADMIN', email: 'a@e2.ht' },
+      { id: 'u3', entreprise_id: 'e2', actif: true, role: 'AGENT', email: 'b@e2.ht' },
+    ],
+    audit: [
+      { id: 'a1', entreprise_id: 'e1', username: 'admin', action: 'clients.create', table_name: 'clients', details: 'Client créé', created_at: '2026-12-01T10:00:00Z' },
+      { id: 'a2', entreprise_id: 'e2', username: 'admin2', action: 'users.update', table_name: 'users', details: 'Rôle modifié AGENT -> ADMIN', created_at: '2026-12-03T12:00:00Z' },
+    ],
+  };
+  const saPro = {
+    tickets: [{ id: 't1', statut: 'OUVERT' }, { id: 't2', statut: 'FERME' }],
+    incidents: [{ id: 'i1', statut: 'EN_COURS' }],
+    securityAlerts: [{ id: 's1', statut: 'OUVERTE' }],
+    onboarding: [{ id: 'o1', statut: 'EN_VERIFICATION', checklist_json: { identite_verifiee: true, admin_prepare: true, plan_valide: false, conditions_acceptees: false } }],
+    billing: [
+      { id: 'b1', montant: 4500, statut: 'PAYE' },
+      { id: 'b2', montant: 15000, statut: 'EN_ATTENTE' },
+      { id: 'b3', montant: 4500, statut: 'EN_RETARD' },
+    ],
+    flags: [
+      { flag_key: 'rapports_avances', scope: 'GLOBAL', enabled: false },
+      { flag_key: 'rapports_avances', scope: 'PLAN', plan_cible: 'PRO', enabled: true },
+      { flag_key: 'export_auto', scope: 'ENTREPRISE', entreprise_id: 'e1', enabled: true },
+    ],
+    announcements: [{ id: 'ann1', actif: true }],
+    maintenance: [{ id: 'm1', statut: 'EN_COURS', maintenance_mode: true }],
+  };
+
+  const ov = computeSaProOverview(SA, saPro, '2026-12-04');
+  assert.equal(ov.entreprisesTotal, 2);
+  assert.equal(ov.entreprisesExpirees, 1);
+  assert.equal(ov.entreprisesExpirationProche, 1);
+  assert.equal(ov.epargneTotale, 65000);
+  assert.equal(ov.ticketsOuverts, 1);
+  assert.equal(ov.montantImpaye, 19500);
+  assert.equal(ov.maintenanceActive, true);
+
+  const findings = detectSecurityFindings(SA, '2026-12-04');
+  assert.equal(findings.some(f => f.categorie === 'CONTRAT'), true);
+  assert.equal(findings.some(f => f.categorie === 'QUOTA'), true);
+  assert.equal(findings.some(f => f.categorie === 'ROLE'), true);
+
+  const bStats = computeBillingStats(saPro.billing);
+  assert.equal(bStats.totalPaid, 4500);
+  assert.equal(bStats.totalPending, 15000);
+  assert.equal(bStats.totalOverdue, 4500);
+
+  const prog = computeOnboardingProgress(saPro.onboarding[0]);
+  assert.equal(prog.done, 2);
+  assert.equal(prog.pct, 50);
+
+  const filtered = filterAuditLogs(SA.audit, { entrepriseId: 'e2', query: 'Rôle' });
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].id, 'a2');
+
+  const paged = paginateList(Array.from({ length: 30 }, (_, i) => i), 2, 25);
+  assert.equal(paged.items.length, 5);
+  assert.equal(paged.totalPages, 2);
+
+  assert.equal(isFeatureFlagActive(saPro.flags, 'rapports_avances', SA.entreprises[0]), true);
+  assert.equal(isFeatureFlagActive(saPro.flags, 'rapports_avances', SA.entreprises[1]), false);
+  assert.equal(isFeatureFlagActive(saPro.flags, 'export_auto', SA.entreprises[0]), true);
+});
+
+test('SUPERADMIN PRO views render all 10 modules and enforce strict SUPERADMIN role access', () => {
+  const denied = renderSaProView({ tab: 'overview' }, { entreprises: [], users: [], audit: [] }, 'ADMIN', 'u1');
+  assert.match(denied, /Accès refusé/);
+
+  const SA = {
+    entreprises: [{ id: 'e1', nom: 'Ayiti Fin', actif: true, plan: 'PRO', max_users: 8, epargne: 12000, nb_clients: 4, nb_comptes: 5 }],
+    users: [{ id: 'u1', entreprise_id: 'e1', actif: true, role: 'ADMIN' }],
+    audit: [{ id: 'a1', entreprise_id: 'e1', username: 'admin', action: 'clients.create', details: 'Test', created_at: '2026-12-04T10:00:00Z' }],
+  };
+  const state = {
+    schemaReady: false,
+    tab: 'overview',
+    checks: [],
+    incidents: [],
+    securityAlerts: [],
+    billing: [],
+    tickets: [],
+    ticketMessages: [],
+    onboarding: [],
+    onboardingDocs: [],
+    flags: [],
+    flagHistory: [],
+    announcements: [],
+    maintenance: [],
+  };
+
+  for (const mod of SA_PRO_MODULES) {
+    const html = renderSaProView({ ...state, tab: mod.key }, SA, 'SUPERADMIN', 'sa-1');
+    assert.match(html, /AYIFIN SUPERADMIN PRO/);
+    assert.match(html, /AYIFIN_SUPERADMIN_PRO_MIGRATION\.sql/);
+  }
+
+  const noticeHtml = renderTenantNoticesBanner({
+    maintenance: { titre: 'Mise à jour nocturne', notes: 'Fenêtre courte' },
+    announcements: [{ type_message: 'INFO', titre: 'Nouveau module', contenu: 'Disponible' }],
+  });
+  assert.match(noticeHtml, /Mise à jour nocturne/);
+  assert.match(noticeHtml, /Nouveau module/);
+});
+
+test('AYIFIN_SUPERADMIN_PRO_MIGRATION.sql satisfies strict non-destructive and RLS security constraints', () => {
+  const sqlRaw = fs.readFileSync(path.resolve('AYIFIN_SUPERADMIN_PRO_MIGRATION.sql'), 'utf8');
+  // Retirer uniquement les lignes de commentaires SQL pour inspecter les instructions réelles
+  const sqlCode = sqlRaw
+    .split('\n')
+    .filter(line => !line.trim().startsWith('--'))
+    .join('\n')
+    .toLowerCase();
+
+  for (const forbidden of [
+    /\bdrop\s+table\b/,
+    /\bdrop\s+column\b/,
+    /\bdrop\s+schema\b/,
+    /\btruncate\b/,
+    /\bdelete\s+from\b/,
+    /\bdrop\s+policy\b/,
+    /\bdrop\s+function\b/,
+    /service_role/,
+  ]) {
+    assert.equal(forbidden.test(sqlCode), false, `Instruction SQL interdite détectée : ${forbidden}`);
+  }
+
+  // Aucun ALTER TABLE sur les tables existantes du coeur AYIFIN
+  const alterMatches = [...sqlCode.matchAll(/alter\s+table\s+(?:public\.)?([a-z0-9_]+)/g)].map(m => m[1]);
+  assert.ok(alterMatches.length === 13, `Attendu 13 ALTER TABLE ENABLE ROW LEVEL SECURITY sur sa_pro_*, trouvé ${alterMatches.length}`);
+  for (const tbl of alterMatches) {
+    assert.ok(tbl.startsWith('sa_pro_'), `ALTER TABLE interdit sur table existante : ${tbl}`);
+  }
+
+  // Toutes les fonctions créées/remplacées doivent porter le préfixe sa_pro_
+  const fnMatches = [...sqlCode.matchAll(/create\s+or\s+replace\s+function\s+(?:public\.)?([a-z0-9_]+)/g)].map(m => m[1]);
+  assert.ok(fnMatches.length >= 6);
+  for (const fn of fnMatches) {
+    assert.ok(fn.startsWith('sa_pro_'), `Fonction non préfixée sa_pro_ détectée : ${fn}`);
+  }
+});
+

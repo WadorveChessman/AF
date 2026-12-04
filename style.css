@@ -1178,6 +1178,102 @@ td.num, th.num {
   flex-shrink: 0;
 }
 
+/* AYIFIN SUPERADMIN PRO */
+.sapro-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 14px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--bd);
+}
+
+.sapro-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--bd);
+  background: var(--sf);
+  color: var(--mu);
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sapro-tab.on {
+  background: var(--pr);
+  color: #fff;
+  border-color: var(--pr);
+}
+
+.sapro-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 14px;
+}
+
+@media (min-width: 960px) {
+  .sapro-grid {
+    grid-template-columns: 360px 1fr;
+    align-items: start;
+  }
+}
+
+.row.sapro-active {
+  border-color: var(--pr);
+  box-shadow: 0 0 0 2px var(--pr-soft);
+}
+
+.sapro-thread {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 8px;
+  border: 1px solid var(--bd);
+  border-radius: 10px;
+  background: var(--sf2);
+}
+
+.sapro-msg {
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--sf);
+  border: 1px solid var(--bd);
+  font-size: 0.86rem;
+}
+
+.sapro-msg.internal {
+  border-left: 4px solid var(--or);
+  background: var(--or-soft);
+}
+
+.sapro-check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--bd);
+  border-radius: 10px;
+  background: var(--sf2);
+  color: var(--tx);
+  font: inherit;
+  font-size: 0.86rem;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sapro-check.done {
+  border-color: rgba(21, 128, 61, 0.35);
+  background: var(--gr-soft);
+  color: var(--gr);
+}
+
 #print-root {
   display: none;
 }

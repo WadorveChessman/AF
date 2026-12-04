@@ -8,7 +8,10 @@ const PORT = parseInt(process.env.PORT || '3000', 10);
 const HOST = '0.0.0.0';
 
 // Do not expose server, database migrations, Edge Functions, tests, or dotfiles publicly
-const BLOCKED_FILES = new Set(['/server.js', '/package.json', '/package-lock.json', '/bun.lock', '/schema.sql', '/metadata.json', '/README.md']);
+const BLOCKED_FILES = new Set([
+  '/server.js', '/package.json', '/package-lock.json', '/bun.lock',
+  '/schema.sql', '/AYIFIN_SUPERADMIN_PRO_MIGRATION.sql', '/metadata.json', '/README.md',
+]);
 const BLOCKED_PREFIXES = ['/migrations', '/supabase', '/tests'];
 app.use((req, res, next) => {
   const p = req.path || '';

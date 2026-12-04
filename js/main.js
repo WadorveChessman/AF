@@ -22,9 +22,20 @@ import {
   retryOutboxItem, runSyncQueue, SYNC_STATUS, updateBadgeStatus,
 } from './sync-engine.js';
 import {
-  $, applyEnterpriseBranding, closeM, confirmDialog, errMsg, esc, fd, ico, iso,
+  $, applyEnterpriseBranding, closeM, confirmDialog, errMsg, esc, exportCsv, fd, fdt, ico, iso,
   logoHtml, modal, promptDialog, setCurrency, statutBadge, theme, today, toast, money, uuid,
 } from './utils.js';
+import {
+  addOnboardingDoc, addTicketMessage, createOnboarding, createTicket,
+  loadActiveNotices, loadSaProData, markOnboardingConverted, runHealthDiagnostic,
+  saveAnnouncement, saveBillingRecord, saveFeatureFlag, saveIncident,
+  saveMaintenanceEvent, saveSecurityAlert, toggleAnnouncement, toggleFeatureFlag,
+  updateBillingStatus, updateIncidentStatus, updateMaintenanceStatus,
+  updateOnboardingChecklist, updateOnboardingDocStatus, updateSecurityAlertStatus,
+  updateTicketStatus,
+} from './sa-pro-client.js';
+import { filterAuditLogs, SA_PRO_MODULES } from './sa-pro-logic.js';
+import { renderSaProView, renderTenantNoticesBanner } from './views-sa-pro.js';
 import { renderAccountDetailView, renderAccountsView, renderOperationsView } from './views-accounts.js';
 import {
   renderEnterprisesView, renderEnterpriseDetailView, renderJournalView,
@@ -44,6 +55,42 @@ const EMPTY = () => ({
 
 let db = EMPTY();
 let SA = { entreprises: [], users: [], audit: [] };
+let saProState = {
+  schemaReady: false,
+  tab: 'overview',
+  metrics: null,
+  securitySnapshot: null,
+  auditGlobal: [],
+  checks: [],
+  incidents: [],
+  securityAlerts: [],
+  billing: [],
+  tickets: [],
+  ticketMessages: [],
+  onboarding: [],
+  onboardingDocs: [],
+  flags: [],
+  flagHistory: [],
+  announcements: [],
+  announcementTargets: [],
+  maintenance: [],
+  incStatut: 'TOUS',
+  secStatut: 'TOUS',
+  billQ: '',
+  billStatut: 'TOUS',
+  ticketQ: '',
+  ticketStatut: 'TOUS',
+  activeTicketId: '',
+  onbQ: '',
+  activeOnboardingId: '',
+  auditQ: '',
+  auditEnt: '',
+  auditStart: '',
+  auditEnd: '',
+  auditPage: 1,
+  flagQ: '',
+};
+let activeNotices = { announcements: [], maintenance: null };
 const F = { q: '', cstatut: 'Tous', pstatut: 'Tous', uq: '', dPreset: 'all', dStart: '', dEnd: '' };
 let rt = null;
 let offlineBootCandidate = null;
@@ -69,6 +116,7 @@ const NAV_ALL = [
   ['rapports', 'Rapports', 'chart', T3],
   ['notifications', 'Alertes', 'bell', T3],
   ['entreprises', 'Entreprises', 'building', ['SUPERADMIN']],
+  ['sapro', 'SuperAdmin Pro', 'shield', ['SUPERADMIN']],
   ['utilisateurs', 'Utilisateurs', 'shield', ['SUPERADMIN', 'ADMIN']],
   ['journal', 'Journal', 'list', ['SUPERADMIN', 'ADMIN']],
   ['settings', 'Réglages', 'gear', ROLES],
@@ -79,6 +127,7 @@ const ACCESS = {
   prets: T3, pret: T3, echeances: T3, rapports: T3, notifications: T3,
   utilisateurs: ['SUPERADMIN', 'ADMIN'], journal: ['SUPERADMIN', 'ADMIN'],
   settings: ROLES, entreprises: ['SUPERADMIN'], entreprise: ['SUPERADMIN'],
+  sapro: ['SUPERADMIN'],
 };
 
 function unsubscribe() {
@@ -101,11 +150,14 @@ async function loadAll() {
   if (!db.entreprise) return;
   const d = await sbLoadAll(db.entreprise.id, isAdmin());
   Object.keys(d).forEach(k => { db[k] = d[k] || []; });
+  activeNotices = await loadActiveNotices();
   await saveLocalCache();
 }
 
 async function loadSA() {
-  SA = await sbLoadSuper();
+  const [base, pro] = await Promise.all([sbLoadSuper(), loadSaProData()]);
+  SA = base;
+  Object.assign(saProState, pro);
 }
 
 async function refresh() {
@@ -666,6 +718,9 @@ const SUB = {
     } catch (e) {
       toast('Entreprise créée, mais administrateur NON créé : ' + errMsg(e), true);
     }
+    if (d.onboarding_id) {
+      try { await markOnboardingConverted(d.onboarding_id, id); } catch { /* ignore */ }
+    }
     closeM();
     await loadSA();
     location.hash = '#/entreprise/' + id;
@@ -787,6 +842,90 @@ const SUB = {
     await loadAll();
     render();
   },
+
+  // AYIFIN SUPERADMIN PRO Forms
+  async fsapro_inc(_f, d) {
+    if (!isSA()) throw new Error('Action réservée au SuperAdmin.');
+    await saveIncident(d, db.user.id);
+    toast('Incident enregistré.');
+    closeM();
+    await loadSA();
+    render();
+  },
+  async fsapro_sec(_f, d) {
+    if (!isSA()) throw new Error('Action réservée au SuperAdmin.');
+    await saveSecurityAlert(d, db.user.id);
+    toast('Alerte sécurité créée.');
+    closeM();
+    await loadSA();
+    render();
+  },
+  async fsapro_bill(_f, d) {
+    if (!isSA()) throw new Error('Action réservée au SuperAdmin.');
+    await saveBillingRecord(d, db.user.id);
+    toast('Facture enregistrée.');
+    closeM();
+    await loadSA();
+    render();
+  },
+  async fsapro_tkt(_f, d) {
+    if (!isSA()) throw new Error('Action réservée au SuperAdmin.');
+    const t = await createTicket(d, db.user);
+    if (t?.id) saProState.activeTicketId = t.id;
+    toast('Ticket de support créé.');
+    closeM();
+    await loadSA();
+    render();
+  },
+  async fsapro_tmsg(f, d) {
+    if (!isSA()) throw new Error('Action réservée au SuperAdmin.');
+    await addTicketMessage(d.ticket_id, d.entreprise_id || null, d.message, Boolean(d.is_internal), db.user);
+    f.reset();
+    toast('Message ajouté au ticket.');
+    await loadSA();
+    render();
+  },
+  async fsapro_onb(_f, d) {
+    if (!isSA()) throw new Error('Action réservée au SuperAdmin.');
+    await createOnboarding(d, db.user.id);
+    toast('Dossier d\'intégration créé.');
+    closeM();
+    await loadSA();
+    render();
+  },
+  async fsapro_onbdoc(_f, d) {
+    if (!isSA()) throw new Error('Action réservée au SuperAdmin.');
+    await addOnboardingDoc(d.onboarding_id, d);
+    toast('Pièce d\'intégration ajoutée.');
+    closeM();
+    await loadSA();
+    render();
+  },
+  async fsapro_flag(_f, d) {
+    if (!isSA()) throw new Error('Action réservée au SuperAdmin.');
+    await saveFeatureFlag(d, db.user.id);
+    toast('Feature flag enregistré.');
+    closeM();
+    await loadSA();
+    render();
+  },
+  async fsapro_ann(f, d) {
+    if (!isSA()) throw new Error('Action réservée au SuperAdmin.');
+    const targets = Array.from(f.querySelectorAll('[name="target_ents"]:checked')).map(x => x.value);
+    await saveAnnouncement(d, targets, db.user.id);
+    toast('Annonce publiée.');
+    closeM();
+    await loadSA();
+    render();
+  },
+  async fsapro_maint(_f, d) {
+    if (!isSA()) throw new Error('Action réservée au SuperAdmin.');
+    await saveMaintenanceEvent(d, db.user.id);
+    toast('Événement de continuité enregistré.');
+    closeM();
+    await loadSA();
+    render();
+  },
 };
 
 // ==================== ACTIONS ====================
@@ -810,6 +949,9 @@ const ACT = {
     await sbSignOut();
     db = EMPTY();
     SA = { entreprises: [], users: [], audit: [] };
+    activeNotices = { announcements: [], maintenance: null };
+    saProState.tab = 'overview';
+    saProState.schemaReady = false;
     setCurrency('HTG');
     applyEnterpriseBranding(null);
     location.hash = '';
@@ -1376,6 +1518,308 @@ const ACT = {
     if (!rows || !rows.length) { toast('Aucun historique de contrat.'); return; }
     modal(`<h2>Historique contrats</h2><div class="card">${rows.map(r => `<div class="row"><div><b>${esc(r.plan)}</b><small>${fd(r.date_debut)} → ${fd(r.date_fin)} · ${r.duree_mois} mois</small></div><div class="amt green">${money(r.prix)}</div></div>`).join('')}</div>${cancelBtn}`);
   },
+
+  // AYIFIN SUPERADMIN PRO Actions
+  sapro_tab(id) {
+    if (!isSA()) return;
+    if (SA_PRO_MODULES.some(m => m.key === id)) {
+      saProState.tab = id;
+      location.hash = '#/sapro/' + id;
+      render();
+    }
+  },
+  async sapro_refresh() {
+    if (!isSA()) return;
+    await loadSA();
+    toast('Données SUPERADMIN PRO actualisées.');
+    render();
+  },
+  async sapro_health() {
+    if (!isSA()) return;
+    const res = await runHealthDiagnostic();
+    toast(`Diagnostic DB : ${res.status} (SQL ${res.latency_ms} ms · RTT ${res.client_rtt_ms} ms)`);
+    await loadSA();
+    render();
+  },
+  sapro_incnew() {
+    if (!isSA()) return;
+    const entOpts = `<option value="">— Plateforme globale —</option>` + SA.entreprises.map(e => `<option value="${esc(e.id)}">${esc(e.nom)}</option>`).join('');
+    modal(`<h2>Déclarer un incident système</h2><form id="fsapro_inc" class="form">
+      <label>Titre *<input name="titre" required minlength="3"></label>
+      <div class="form-grid">
+        <label>Institution concernée<select name="entreprise_id">${entOpts}</select></label>
+        <label>Sévérité<select name="severite"><option value="BASSE">BASSE</option><option value="MOYENNE" selected>MOYENNE</option><option value="HAUTE">HAUTE</option><option value="CRITIQUE">CRITIQUE</option></select></label>
+      </div>
+      <label>Description<textarea name="description" rows="3"></textarea></label>
+      <button class="btn big" type="submit">Enregistrer l'incident</button>${cancelBtn}</form>`);
+  },
+  async sapro_incstat(id, ds) {
+    if (!isSA()) return;
+    let res = null;
+    if (ds.statut === 'RESOLU') {
+      res = await promptDialog('Résolution d\'incident', 'Note de résolution (optionnel)', '', false);
+      if (res === null) return;
+    }
+    await updateIncidentStatus(id, ds.statut, res);
+    toast('Statut de l\'incident mis à jour.');
+    await loadSA();
+    render();
+  },
+  sapro_secnew() {
+    if (!isSA()) return;
+    const entOpts = `<option value="">— Plateforme globale —</option>` + SA.entreprises.map(e => `<option value="${esc(e.id)}">${esc(e.nom)}</option>`).join('');
+    modal(`<h2>Nouvelle alerte de sécurité</h2><form id="fsapro_sec" class="form">
+      <label>Titre *<input name="titre" required minlength="3"></label>
+      <div class="form-grid">
+        <label>Institution<select name="entreprise_id">${entOpts}</select></label>
+        <label>Catégorie<select name="categorie"><option value="ACCES">ACCES</option><option value="ROLE">ROLE</option><option value="CONTRAT">CONTRAT</option><option value="QUOTA">QUOTA</option><option value="INTEGRITE">INTEGRITE</option><option value="AUTRE">AUTRE</option></select></label>
+        <label>Niveau<select name="niveau"><option value="FAIBLE">FAIBLE</option><option value="MOYEN" selected>MOYEN</option><option value="ELEVE">ELEVE</option><option value="CRITIQUE">CRITIQUE</option></select></label>
+      </div>
+      <label>Détails<textarea name="details" rows="3"></textarea></label>
+      <button class="btn big" type="submit">Créer l'alerte</button>${cancelBtn}</form>`);
+  },
+  async sapro_secstat(id, ds) {
+    if (!isSA()) return;
+    await updateSecurityAlertStatus(id, ds.statut, db.user.id);
+    toast('Alerte sécurité mise à jour.');
+    await loadSA();
+    render();
+  },
+  sapro_billnew(id) {
+    if (!isSA()) return;
+    const rec = id ? saProState.billing.find(x => x.id === id) : null;
+    const entOpts = `<option value="">— Choisir une institution —</option>` + SA.entreprises.map(e => `<option value="${esc(e.id)}" ${rec?.entreprise_id === e.id ? 'selected' : ''}>${esc(e.nom)} (${esc(e.plan)})</option>`).join('');
+    modal(`<h2>${rec ? 'Modifier la facture' : 'Nouvelle facture / abonnement'}</h2><form id="fsapro_bill" class="form">
+      <input type="hidden" name="id" value="${esc(rec?.id || '')}">
+      <label>Institution *<select name="entreprise_id" required>${entOpts}</select></label>
+      <div class="form-grid">
+        <label>Référence<input name="reference" value="${esc(rec?.reference || '')}" placeholder="Auto si vide"></label>
+        <label>Plan<select name="plan">${['STANDARD', 'PRO', 'PREMIUM', 'CUSTOM'].map(p => `<option value="${p}" ${(rec?.plan || 'STANDARD') === p ? 'selected' : ''}>${p}</option>`).join('')}</select></label>
+        <label>Montant *<input name="montant" type="number" step="0.01" min="0" required value="${rec?.montant ?? 4500}"></label>
+        <label>Devise<select name="devise">${['HTG', 'USD', 'EUR'].map(d => `<option value="${d}" ${(rec?.devise || 'HTG') === d ? 'selected' : ''}>${d}</option>`).join('')}</select></label>
+        <label>Début période<input name="periode_debut" type="date" value="${esc(rec?.periode_debut || today())}"></label>
+        <label>Fin période<input name="periode_fin" type="date" value="${esc(rec?.periode_fin || '')}"></label>
+        <label>Statut<select name="statut">${['EN_ATTENTE', 'PAYE', 'EN_RETARD', 'ANNULE'].map(s => `<option value="${s}" ${(rec?.statut || 'EN_ATTENTE') === s ? 'selected' : ''}>${s}</option>`).join('')}</select></label>
+        <label>Mode de règlement<input name="mode_paiement" value="${esc(rec?.mode_paiement || '')}" placeholder="Virement, Chèque, Espèces…"></label>
+      </div>
+      <label>Notes<textarea name="notes" rows="2">${esc(rec?.notes || '')}</textarea></label>
+      <button class="btn big" type="submit">Enregistrer</button>${cancelBtn}</form>`, true);
+  },
+  sapro_billedit(id) { ACT.sapro_billnew(id); },
+  async sapro_billstat(id, ds) {
+    if (!isSA()) return;
+    let mode = null;
+    if (ds.statut === 'PAYE') {
+      mode = await promptDialog('Valider le règlement', 'Mode de paiement (Virement, Chèque, Espèces…)', 'Virement bancaire', false);
+      if (mode === null) return;
+    }
+    await updateBillingStatus(id, ds.statut, mode);
+    toast('Statut de facturation mis à jour.');
+    await loadSA();
+    render();
+  },
+  sapro_billcsv() {
+    if (!isSA()) return;
+    const rows = saProState.billing.map(b => {
+      const e = SA.entreprises.find(x => x.id === b.entreprise_id);
+      return [b.reference, e?.nom || '', b.plan, b.periode_debut, b.periode_fin || '', b.montant, b.devise, b.statut, b.mode_paiement || '', b.date_paiement || ''];
+    });
+    exportCsv(`ayifin-facturation-${today()}.csv`, [['Référence', 'Institution', 'Plan', 'Début', 'Fin', 'Montant', 'Devise', 'Statut', 'Mode', 'Date paiement'], ...rows]);
+  },
+  sapro_tktnew() {
+    if (!isSA()) return;
+    const entOpts = `<option value="">— Plateforme / Interne —</option>` + SA.entreprises.map(e => `<option value="${esc(e.id)}">${esc(e.nom)}</option>`).join('');
+    modal(`<h2>Nouveau ticket de support</h2><form id="fsapro_tkt" class="form">
+      <label>Sujet *<input name="sujet" required minlength="3"></label>
+      <div class="form-grid">
+        <label>Institution<select name="entreprise_id">${entOpts}</select></label>
+        <label>Catégorie<select name="categorie">${['TECHNIQUE', 'FACTURATION', 'ACCES', 'DONNEES', 'FORMATION', 'AUTRE'].map(c => `<option value="${c}">${c}</option>`).join('')}</select></label>
+        <label>Priorité<select name="priorite">${['BASSE', 'NORMALE', 'HAUTE', 'URGENTE'].map(p => `<option value="${p}" ${p === 'NORMALE' ? 'selected' : ''}>${p}</option>`).join('')}</select></label>
+      </div>
+      <label>Description détaillée<textarea name="description" rows="3"></textarea></label>
+      <button class="btn big" type="submit">Créer le ticket</button>${cancelBtn}</form>`);
+  },
+  sapro_tktview(id) {
+    saProState.activeTicketId = id;
+    render();
+  },
+  async sapro_tktstat(id, ds) {
+    if (!isSA()) return;
+    await updateTicketStatus(id, ds.statut);
+    toast('Statut du ticket mis à jour.');
+    await loadSA();
+    render();
+  },
+  sapro_onbnew() {
+    if (!isSA()) return;
+    modal(`<h2>Nouveau dossier d'intégration</h2><form id="fsapro_onb" class="form">
+      <div class="form-grid">
+        <label>Nom de l'institution *<input name="nom_institution" required minlength="2"></label>
+        <label>Slogan<input name="slogan"></label>
+        <label>Email institution<input name="email" type="email"></label>
+        <label>Téléphone institution<input name="telephone"></label>
+        <label>Devise<select name="devise"><option value="HTG">HTG</option><option value="USD">USD</option><option value="EUR">EUR</option></select></label>
+        <label>Plan cible<select name="plan_cible"><option value="STANDARD">STANDARD</option><option value="PRO">PRO</option><option value="PREMIUM">PREMIUM</option></select></label>
+      </div>
+      <label>Adresse<input name="adresse"></label>
+      <h3>Responsable / Futur Administrateur</h3>
+      <div class="form-grid">
+        <label>Nom du responsable *<input name="responsable_nom" required></label>
+        <label>Email du responsable *<input name="responsable_email" type="email" required></label>
+        <label>Téléphone du responsable<input name="responsable_tel"></label>
+      </div>
+      <label>Notes<textarea name="notes" rows="2"></textarea></label>
+      <button class="btn big" type="submit">Créer le dossier</button>${cancelBtn}</form>`, true);
+  },
+  sapro_onbview(id) {
+    saProState.activeOnboardingId = id;
+    render();
+  },
+  async sapro_onbchk(id, ds) {
+    if (!isSA()) return;
+    const item = saProState.onboarding.find(x => x.id === id);
+    if (!item) return;
+    const chk = { ...(item.checklist_json || {}), [ds.key]: !item.checklist_json?.[ds.key] };
+    await updateOnboardingChecklist(id, chk, null, item.statut === 'BROUILLON' ? 'EN_VERIFICATION' : null);
+    await loadSA();
+    render();
+  },
+  async sapro_onbetape(id, ds) {
+    if (!isSA()) return;
+    await updateOnboardingChecklist(id, null, ds.etape, null);
+    toast('Étape d\'intégration mise à jour.');
+    await loadSA();
+    render();
+  },
+  async sapro_onbreject(id) {
+    if (!isSA()) return;
+    if (!(await confirmDialog('Rejeter le dossier', 'Confirmer le rejet de ce dossier d\'intégration ?', 'Rejeter', true))) return;
+    await updateOnboardingChecklist(id, null, null, 'REJETE');
+    await loadSA();
+    render();
+  },
+  sapro_onbdoc(id) {
+    if (!isSA()) return;
+    modal(`<h2>Ajouter une pièce d'intégration</h2><form id="fsapro_onbdoc" class="form">
+      <input type="hidden" name="onboarding_id" value="${esc(id)}">
+      <label>Type de document<select name="type_doc"><option value="STATUTS">Statuts légaux</option><option value="PATENTE">Patente / Licence</option><option value="PIECE_ADMIN">Pièce identité responsable</option><option value="CONTRAT">Contrat signé</option><option value="AUTRE">Autre</option></select></label>
+      <label>Intitulé *<input name="titre" required></label>
+      <label>Commentaire<textarea name="commentaire" rows="2"></textarea></label>
+      <button class="btn big" type="submit">Ajouter</button>${cancelBtn}</form>`);
+  },
+  async sapro_onbdocstat(id, ds) {
+    if (!isSA()) return;
+    await updateOnboardingDocStatus(id, ds.statut, db.user.id);
+    await loadSA();
+    render();
+  },
+  sapro_onbconvert(id) {
+    if (!isSA()) return;
+    const o = saProState.onboarding.find(x => x.id === id);
+    if (!o) return;
+    modal(`<h2>Convertir en entreprise AYIFIN</h2><form id="fentnew" class="form">
+      <input type="hidden" name="onboarding_id" value="${esc(o.id)}">
+      ${entFields({
+        nom: o.nom_institution, slogan: o.slogan || '', adresse: o.adresse || '',
+        telephone: o.telephone || '', email: o.email || '', devise: o.devise || 'HTG',
+        max_users: o.plan_cible === 'PREMIUM' ? 20 : o.plan_cible === 'PRO' ? 8 : 3,
+        plan: o.plan_cible || 'STANDARD', couleur: '#0b2559',
+      }, true)}
+      <h3>Administrateur initial</h3>
+      <label>Nom complet *<input name="admin_nom" required value="${esc(o.responsable_nom || '')}"></label>
+      <label>Email *<input name="admin_email" type="email" required value="${esc(o.responsable_email || '')}" autocomplete="off"></label>
+      <label>Téléphone<input name="admin_tel" value="${esc(o.responsable_tel || '')}"></label>
+      <label>Mot de passe (8 car. min.)<input name="admin_pw" type="text" minlength="8" required autocomplete="off"></label>
+      <button class="btn big">Créer et activer l'institution</button>${cancelBtn}</form>`, true);
+  },
+  sapro_auditcsv() {
+    if (!isSA()) return;
+    const src = saProState.schemaReady && saProState.auditGlobal?.length ? saProState.auditGlobal : (SA.audit || []);
+    const filtered = filterAuditLogs(src, {
+      query: saProState.auditQ, entrepriseId: saProState.auditEnt,
+      dateStart: saProState.auditStart, dateEnd: saProState.auditEnd,
+    });
+    const rows = filtered.map(a => {
+      const e = SA.entreprises.find(x => x.id === a.entreprise_id);
+      return [fdt(a.created_at), e?.nom || 'Plateforme', a.username || '', a.action || '', a.table_name || '', a.details || ''];
+    });
+    exportCsv(`ayifin-audit-global-${today()}.csv`, [['Date', 'Institution', 'Utilisateur', 'Action', 'Table', 'Détails'], ...rows]);
+  },
+  sapro_auditpage(id) {
+    saProState.auditPage = Math.max(1, parseInt(id, 10) || 1);
+    render();
+  },
+  sapro_flagnew(id) {
+    if (!isSA()) return;
+    const f = id ? saProState.flags.find(x => x.id === id) : null;
+    const entOpts = `<option value="">— Toutes —</option>` + SA.entreprises.map(e => `<option value="${esc(e.id)}" ${f?.entreprise_id === e.id ? 'selected' : ''}>${esc(e.nom)}</option>`).join('');
+    modal(`<h2>${f ? 'Configurer' : 'Nouveau'} feature flag</h2><form id="fsapro_flag" class="form">
+      <input type="hidden" name="id" value="${esc(f?.id || '')}">
+      <div class="form-grid">
+        <label>Clé technique *<input name="flag_key" required value="${esc(f?.flag_key || '')}" placeholder="ex: module_sms_rappel" ${f ? 'readonly' : ''}></label>
+        <label>Nom fonctionnel *<input name="nom" required value="${esc(f?.nom || '')}"></label>
+        <label>Portée<select name="scope">${['GLOBAL', 'PLAN', 'ENTREPRISE'].map(s => `<option value="${s}" ${(f?.scope || 'GLOBAL') === s ? 'selected' : ''}>${s}</option>`).join('')}</select></label>
+        <label>Plan ciblé (si scope PLAN)<select name="plan_cible">${['STANDARD', 'PRO', 'PREMIUM'].map(p => `<option value="${p}" ${(f?.plan_cible || 'PRO') === p ? 'selected' : ''}>${p}</option>`).join('')}</select></label>
+      </div>
+      <label>Institution ciblée (si scope ENTREPRISE)<select name="entreprise_id">${entOpts}</select></label>
+      <label>Description<textarea name="description" rows="2">${esc(f?.description || '')}</textarea></label>
+      <label>Motif du changement<input name="reason" placeholder="Optionnel"></label>
+      <label class="check-row"><input type="checkbox" name="enabled" ${f?.enabled ? 'checked' : ''}><span>Fonctionnalité activée</span></label>
+      <button class="btn big" type="submit">Enregistrer</button>${cancelBtn}</form>`, true);
+  },
+  sapro_flagedit(id) { ACT.sapro_flagnew(id); },
+  async sapro_flagtoggle(id) {
+    if (!isSA()) return;
+    const f = saProState.flags.find(x => x.id === id);
+    if (!f) return;
+    await toggleFeatureFlag(f, db.user.id);
+    toast(`Flag « ${f.flag_key} » ${f.enabled ? 'désactivé' : 'activé'}.`);
+    await loadSA();
+    render();
+  },
+  sapro_annnew() {
+    if (!isSA()) return;
+    const entCheckboxes = SA.entreprises.map(e => `<label class="check-row"><input type="checkbox" name="target_ents" value="${esc(e.id)}"><span>${esc(e.nom)}</span></label>`).join('');
+    modal(`<h2>Nouvelle annonce plateforme</h2><form id="fsapro_ann" class="form">
+      <label>Titre *<input name="titre" required></label>
+      <div class="form-grid">
+        <label>Type<select name="type_message"><option value="INFO">INFO</option><option value="ALERTE">ALERTE</option><option value="MAINTENANCE">MAINTENANCE</option><option value="FACTURATION">FACTURATION</option></select></label>
+        <label>Ciblage<select name="target_scope"><option value="ALL">Toutes les institutions</option><option value="ACTIVE">Institutions actives</option><option value="PLAN">Par plan</option><option value="SPECIFIC">Institutions sélectionnées</option></select></label>
+        <label>Plan ciblé (si PLAN)<select name="target_plan"><option value="STANDARD">STANDARD</option><option value="PRO">PRO</option><option value="PREMIUM">PREMIUM</option></select></label>
+        <label>Date d'expiration<input name="expires_at" type="date"></label>
+      </div>
+      <label>Message *<textarea name="contenu" rows="3" required></textarea></label>
+      ${SA.entreprises.length ? `<h3>Ciblage spécifique (si SPECIFIC)</h3><div style="max-height:140px;overflow:auto;display:grid;gap:6px">${entCheckboxes}</div>` : ''}
+      <button class="btn big" type="submit">Publier l'annonce</button>${cancelBtn}</form>`, true);
+  },
+  async sapro_anntoggle(id, ds) {
+    if (!isSA()) return;
+    await toggleAnnouncement(id, ds.actif === '1');
+    toast('Annonce mise à jour.');
+    await loadSA();
+    render();
+  },
+  sapro_maintnew() {
+    if (!isSA()) return;
+    modal(`<h2>Nouvel événement de continuité / maintenance</h2><form id="fsapro_maint" class="form">
+      <label>Titre *<input name="titre" required minlength="3"></label>
+      <div class="form-grid">
+        <label>Type<select name="type_event"><option value="MAINTENANCE">Fenêtre de maintenance</option><option value="SAUVEGARDE_DECLAREE">Sauvegarde déclarée</option><option value="TEST_CONTINUITE">Test de continuité</option><option value="PLAN_REPRISE">Plan de reprise</option></select></label>
+        <label>Statut initial<select name="statut"><option value="PLANIFIE">PLANIFIE</option><option value="EN_COURS">EN_COURS</option><option value="TERMINE">TERMINE</option></select></label>
+        <label>Début prévu<input name="debut_prevu" type="datetime-local"></label>
+        <label>Fin prévue<input name="fin_prevue" type="datetime-local"></label>
+      </div>
+      <label class="check-row"><input type="checkbox" name="maintenance_mode"><span>Afficher le bandeau de maintenance aux institutions lorsque EN_COURS</span></label>
+      <label>Notes techniques<textarea name="notes" rows="2"></textarea></label>
+      <button class="btn big" type="submit">Enregistrer</button>${cancelBtn}</form>`, true);
+  },
+  async sapro_maintstat(id, ds) {
+    if (!isSA()) return;
+    await updateMaintenanceStatus(id, ds.statut, ds.statut === 'TERMINE' || ds.statut === 'ANNULE' ? false : null);
+    toast('Événement mis à jour.');
+    await loadSA();
+    render();
+  },
 };
 
 // ==================== ROUTER & RENDER ====================
@@ -1396,6 +1840,10 @@ const VIEWS = {
   settings: () => renderSettingsView(db, role(), syncState, pwaState),
   entreprises: () => renderEnterprisesView(SA, F),
   entreprise: arg => renderEnterpriseDetailView(arg, SA, db.user.id),
+  sapro: arg => {
+    if (arg && SA_PRO_MODULES.some(m => m.key === arg)) saProState.tab = arg;
+    return renderSaProView(saProState, SA, role(), db.user?.id);
+  },
 };
 
 const TITLES = { client: 'Fiche client', compte: 'Compte d\'épargne', pret: 'Dossier crédit', entreprise: 'Entreprise' };
@@ -1431,6 +1879,7 @@ function render() {
   const offlineWarn = !syncState.online
     ? `<div class="offline-banner"><span>MODE HORS LIGNE — Données consultées depuis IndexedDB. Les opérations saisies seront mises en attente de confirmation serveur.</span><a href="#/settings">Gérer la file (${pendingCount})</a></div>`
     : '';
+  const noticesHtml = (!isSA() && activeNotices) ? renderTenantNoticesBanner(activeNotices) : '';
 
   const content = VIEWS[key](arg);
   app.innerHTML = `
@@ -1444,7 +1893,7 @@ function render() {
           <div class="topi">${nav.slice(5).map(n => link(n, false)).join('')}</div>
         </div>
       </header>
-      <section class="view">${offlineWarn}${content}</section>
+      <section class="view">${offlineWarn}${noticesHtml}${content}</section>
     </main>
     <nav class="bot">${nav.slice(0, 5).map(n => link(n, true)).join('')}</nav>`;
 
@@ -1513,6 +1962,22 @@ document.addEventListener('input', e => {
     else REPORT_STATE[k] = t.value;
     if (k === 'start' || k === 'end') REPORT_STATE.preset = 'custom';
     render();
+    return;
+  }
+
+  if (t.dataset?.saprof) {
+    const k = t.dataset.saprof;
+    const pos = typeof t.selectionStart === 'number' ? t.selectionStart : null;
+    saProState[k] = t.value;
+    if (k.startsWith('audit')) saProState.auditPage = 1;
+    render();
+    const el = document.querySelector(`[data-saprof="${k}"]`);
+    if (el) {
+      el.focus();
+      if (pos !== null && typeof el.setSelectionRange === 'function') {
+        try { el.setSelectionRange(pos, pos); } catch { /* ignore */ }
+      }
+    }
     return;
   }
 
