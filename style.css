@@ -1274,6 +1274,12 @@ td.num, th.num {
   color: var(--gr);
 }
 
+.authsec-ip {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.84em;
+  word-break: break-all;
+}
+
 #print-root {
   display: none;
 }

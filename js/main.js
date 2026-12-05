@@ -34,7 +34,15 @@ import {
   updateOnboardingChecklist, updateOnboardingDocStatus, updateSecurityAlertStatus,
   updateTicketStatus,
 } from './sa-pro-client.js';
+import {
+  clearTrackedSessionId, fetchUserAuthDetail, loadAuthSecurityData, notifyAuthEvent,
+  purgeExpiredAuthLogs, recordSecurityExport, revokeAllUserSessions, revokeAuthSession,
+  saveAuthSettings, startAuthHeartbeat, stopAuthHeartbeat, suspendUserAuth,
+  unbanUserAuth, updateAuthAlertStatus,
+} from './auth-security-client.js';
+import { AUTH_EVENT_LABELS, AUTH_SEC_TABS, filterAuthLogs } from './auth-security-logic.js';
 import { filterAuditLogs, SA_PRO_MODULES } from './sa-pro-logic.js';
+import { renderAuthSecurityView } from './views-auth-security.js';
 import { renderSaProView, renderTenantNoticesBanner } from './views-sa-pro.js';
 import { renderAccountDetailView, renderAccountsView, renderOperationsView } from './views-accounts.js';
 import {
@@ -90,6 +98,35 @@ let saProState = {
   auditPage: 1,
   flagQ: '',
 };
+const EMPTY_AUTH_SEC = () => ({
+  schemaReady: false,
+  edgeDeployed: false,
+  tab: 'overview',
+  activeUserId: '',
+  selectedAuthUser: null,
+  settings: null,
+  logs: [],
+  sessions: [],
+  alerts: [],
+  authUsers: [],
+  lastLoadedAt: null,
+  logQ: '',
+  logIp: '',
+  logPeriod: 'all',
+  logOutcome: 'all',
+  logEnt: '',
+  logEvent: '',
+  logPage: 1,
+  failPage: 1,
+  sessQ: '',
+  sessStatut: 'TOUS',
+  sessEnt: '',
+  alertStatut: 'TOUTES',
+  alertSev: 'TOUTES',
+  userQ: '',
+  userEnt: '',
+});
+let authSecState = EMPTY_AUTH_SEC();
 let activeNotices = { announcements: [], maintenance: null };
 const F = { q: '', cstatut: 'Tous', pstatut: 'Tous', uq: '', dPreset: 'all', dStart: '', dEnd: '' };
 let rt = null;
@@ -117,6 +154,7 @@ const NAV_ALL = [
   ['notifications', 'Alertes', 'bell', T3],
   ['entreprises', 'Entreprises', 'building', ['SUPERADMIN']],
   ['sapro', 'SuperAdmin Pro', 'shield', ['SUPERADMIN']],
+  ['authsec', 'Sécurité Auth', 'shield', ['SUPERADMIN']],
   ['utilisateurs', 'Utilisateurs', 'shield', ['SUPERADMIN', 'ADMIN']],
   ['journal', 'Journal', 'list', ['SUPERADMIN', 'ADMIN']],
   ['settings', 'Réglages', 'gear', ROLES],
@@ -127,7 +165,7 @@ const ACCESS = {
   prets: T3, pret: T3, echeances: T3, rapports: T3, notifications: T3,
   utilisateurs: ['SUPERADMIN', 'ADMIN'], journal: ['SUPERADMIN', 'ADMIN'],
   settings: ROLES, entreprises: ['SUPERADMIN'], entreprise: ['SUPERADMIN'],
-  sapro: ['SUPERADMIN'],
+  sapro: ['SUPERADMIN'], authsec: ['SUPERADMIN'],
 };
 
 function unsubscribe() {
@@ -154,10 +192,28 @@ async function loadAll() {
   await saveLocalCache();
 }
 
-async function loadSA() {
-  const [base, pro] = await Promise.all([sbLoadSuper(), loadSaProData()]);
+async function loadSA(recordAuthVisit = false) {
+  const [base, pro, authSec] = await Promise.all([
+    sbLoadSuper(),
+    loadSaProData(),
+    loadAuthSecurityData(recordAuthVisit),
+  ]);
   SA = base;
   Object.assign(saProState, pro);
+  Object.assign(authSecState, authSec);
+}
+
+async function handleForcedSessionRevocation(reason) {
+  stopAuthHeartbeat();
+  clearTrackedSessionId();
+  unsubscribe();
+  await sbSignOut();
+  db = EMPTY();
+  SA = { entreprises: [], users: [], audit: [] };
+  authSecState = EMPTY_AUTH_SEC();
+  toast(reason || 'Votre session a été révoquée par le SuperAdmin.', true);
+  location.hash = '';
+  render();
 }
 
 async function refresh() {
@@ -197,6 +253,7 @@ async function initSession() {
     const session = syncState.online ? await sbGetSession() : null;
 
     if (!session) {
+      stopAuthHeartbeat();
       unsubscribe();
       db = EMPTY();
       applyEnterpriseBranding(null);
@@ -226,7 +283,8 @@ async function initSession() {
       applyEnterpriseBranding(null);
       db = EMPTY();
       db.user = profile;
-      await loadSA();
+      await loadSA(false);
+      startAuthHeartbeat(handleForcedSessionRevocation);
       render();
       return;
     }
@@ -248,6 +306,7 @@ async function initSession() {
     await loadAll();
     await refreshSyncQueues(syncState, ent.id, profile.id);
     subscribeRealtime();
+    startAuthHeartbeat(handleForcedSessionRevocation);
     render();
 
     // Lancer la synchronisation si des opérations étaient en attente
@@ -769,6 +828,7 @@ const SUB = {
     if ((d.pw || '').length < 8) throw new Error('8 caractères minimum.');
     if (d.pw !== d.pw2) throw new Error('Les mots de passe ne correspondent pas.');
     await sbUpdatePw(d.pw);
+    notifyAuthEvent('password_changed').catch(() => {});
     toast('Mot de passe modifié.');
     closeM();
   },
@@ -926,6 +986,15 @@ const SUB = {
     await loadSA();
     render();
   },
+
+  // Centre de Sécurité Auth (SUPERADMIN)
+  async fauthsec_settings(_f, d) {
+    if (!isSA()) throw new Error('Action réservée au SuperAdmin.');
+    await saveAuthSettings(d, db.user.id);
+    toast('Paramètres de surveillance Auth enregistrés.');
+    await loadSA();
+    render();
+  },
 };
 
 // ==================== ACTIONS ====================
@@ -945,6 +1014,9 @@ const ACT = {
 
   async logout() {
     closeM();
+    stopAuthHeartbeat();
+    await notifyAuthEvent('logout').catch(() => {});
+    clearTrackedSessionId();
     unsubscribe();
     await sbSignOut();
     db = EMPTY();
@@ -952,6 +1024,7 @@ const ACT = {
     activeNotices = { announcements: [], maintenance: null };
     saProState.tab = 'overview';
     saProState.schemaReady = false;
+    authSecState = EMPTY_AUTH_SEC();
     setCurrency('HTG');
     applyEnterpriseBranding(null);
     location.hash = '';
@@ -1820,6 +1893,149 @@ const ACT = {
     await loadSA();
     render();
   },
+
+  // Centre de Sécurité Supabase Auth Actions (SUPERADMIN exclusivement)
+  authsec_tab(id) {
+    if (!isSA()) return;
+    if (AUTH_SEC_TABS.some(t => t.key === id)) {
+      authSecState.tab = id;
+      authSecState.activeUserId = '';
+      location.hash = '#/authsec/' + id;
+      render();
+    }
+  },
+  async authsec_refresh() {
+    if (!isSA()) return;
+    await loadSA(false);
+    toast('Centre de sécurité Auth actualisé.');
+    render();
+  },
+  authsec_reset() {
+    if (!isSA()) return;
+    authSecState.logQ = '';
+    authSecState.logIp = '';
+    authSecState.logPeriod = 'all';
+    authSecState.logOutcome = 'all';
+    authSecState.logEnt = '';
+    authSecState.logEvent = '';
+    authSecState.logPage = 1;
+    authSecState.failPage = 1;
+    render();
+  },
+  authsec_page(id, ds) {
+    const p = Math.max(1, parseInt(id, 10) || 1);
+    if (ds.tab === 'failures') authSecState.failPage = p;
+    else authSecState.logPage = p;
+    render();
+  },
+  authsec_filterip(ip) {
+    if (!isSA()) return;
+    authSecState.activeUserId = '';
+    authSecState.tab = 'logins';
+    authSecState.logIp = ip || '';
+    authSecState.logPage = 1;
+    location.hash = '#/authsec/logins';
+    render();
+  },
+  async authsec_userdetail(uid) {
+    if (!isSA() || !uid) return;
+    const u = await fetchUserAuthDetail(uid);
+    if (!u) {
+      toast('Métadonnées Auth indisponibles (vérifiez le déploiement de auth-security-admin).', true);
+      return;
+    }
+    authSecState.selectedAuthUser = u;
+    toast('Métadonnées Supabase Auth actualisées.');
+    render();
+  },
+  async authsec_revokesess(id) {
+    if (!isSA()) return;
+    if (!(await confirmDialog('Révoquer la session AYIFIN', 'Confirmer la révocation de cette session ? L\'utilisateur sera déconnecté au prochain contrôle.', 'Révoquer', true))) return;
+    const res = await revokeAuthSession(id, 'Révocation manuelle SUPERADMIN');
+    toast(res?.scope_note || 'Session AYIFIN révoquée.');
+    await loadSA();
+    render();
+  },
+  async authsec_revokeuser(uid) {
+    if (!isSA()) return;
+    if (!(await confirmDialog('Fermer toutes les sessions', 'Fermer toutes les sessions AYIFIN actives de cet utilisateur ?', 'Fermer les sessions', true))) return;
+    const res = await revokeAllUserSessions(uid, 'Fermeture globale par SUPERADMIN');
+    toast(`${res?.sessions_closed ?? 0} session(s) AYIFIN révoquée(s).`);
+    await loadSA();
+    render();
+  },
+  async authsec_banuser(uid) {
+    if (!isSA()) return;
+    const reason = await promptDialog('Bloquer l\'accès Supabase Auth', 'Motif du blocage (enregistré dans l\'audit)', 'Mesure de sécurité préventive', true);
+    if (reason === null) return;
+    await suspendUserAuth(uid, '876000h', reason);
+    toast('Compte bloqué dans Supabase Auth et désactivé dans AYIFIN.');
+    await loadSA();
+    render();
+  },
+  async authsec_unbanuser(uid) {
+    if (!isSA()) return;
+    if (!(await confirmDialog('Débloquer l\'accès Auth', 'Lever le blocage Supabase Auth et réactiver ce compte utilisateur ?', 'Débloquer', false))) return;
+    await unbanUserAuth(uid, true);
+    toast('Accès Supabase Auth rétabli.');
+    await loadSA();
+    render();
+  },
+  async authsec_alertstat(id, ds) {
+    if (!isSA()) return;
+    await updateAuthAlertStatus(id, ds.statut, db.user.id);
+    toast('Statut de l\'alerte mis à jour.');
+    await loadSA();
+    render();
+  },
+  async authsec_purge() {
+    if (!isSA()) return;
+    if (!(await confirmDialog('Purge des journaux Auth expirés', `Supprimer définitivement les journaux Auth et sessions fermées plus anciens que ${authSecState.settings?.retention_jours || 90} jours ?`, 'Purger', true))) return;
+    const res = await purgeExpiredAuthLogs();
+    toast(`Purge terminée : ${res?.logs_deleted ?? 0} log(s) et ${res?.sessions_deleted ?? 0} session(s) supprimé(s).`);
+    await loadSA();
+    render();
+  },
+  authsec_csv(kind) {
+    if (!isSA()) return;
+    const entName = id => SA.entreprises.find(x => x.id === id)?.nom || 'Plateforme';
+    if (kind === 'sessions') {
+      const rows = (authSecState.sessions || []).map(s => [
+        fdt(s.started_at), fdt(s.last_seen_at), s.ended_at ? fdt(s.ended_at) : '',
+        s.user_nom || '', s.user_email || '', s.user_role || '', entName(s.entreprise_id),
+        s.statut, s.verification_level, s.ip_address || '', s.device_type || '', s.browser || '', s.os || '',
+      ]);
+      exportCsv(`ayifin-auth-sessions-${today()}.csv`, [['Début', 'Dernière activité', 'Fin', 'Nom', 'Email', 'Rôle', 'Institution', 'Statut', 'Niveau vérif', 'IP', 'Appareil', 'Navigateur', 'OS'], ...rows]);
+      recordSecurityExport('SESSIONS_CSV', rows.length).catch(() => {});
+      return;
+    }
+    if (kind === 'alerts') {
+      const rows = (authSecState.alerts || []).map(a => [
+        fdt(a.created_at), a.rule_code, a.severite, a.statut, a.titre,
+        entName(a.entreprise_id), a.ip_address || '', a.email_masked || '', a.occurrence_count || 1, a.details || '',
+      ]);
+      exportCsv(`ayifin-auth-alertes-${today()}.csv`, [['Date', 'Règle', 'Sévérité', 'Statut', 'Titre', 'Institution', 'IP', 'Email masqué', 'Occurrences', 'Détails'], ...rows]);
+      recordSecurityExport('ALERTES_CSV', rows.length).catch(() => {});
+      return;
+    }
+    const isFail = kind === 'failures';
+    const filtered = filterAuthLogs(authSecState.logs, {
+      outcome: isFail ? 'failed' : authSecState.logOutcome,
+      eventType: isFail ? 'CONNEXION_ECHOUEE' : authSecState.logEvent,
+      period: authSecState.logPeriod,
+      entrepriseId: authSecState.logEnt,
+      ip: authSecState.logIp,
+      query: authSecState.logQ,
+    });
+    const rows = filtered.map(l => [
+      fdt(l.created_at), AUTH_EVENT_LABELS[l.event_type] || l.event_type, l.success ? 'OUI' : 'NON',
+      l.user_nom || '', l.email_masked || '', l.user_role || '', entName(l.entreprise_id),
+      l.ip_address || '', l.ip_source || '', l.device_type || '', l.browser || '', l.os || '',
+      l.failure_reason || '', l.verification_source || '',
+    ]);
+    exportCsv(`ayifin-auth-${kind || 'logs'}-${today()}.csv`, [['Date', 'Événement', 'Réussi', 'Utilisateur', 'Email masqué', 'Rôle', 'Institution', 'IP', 'Source IP', 'Appareil', 'Navigateur', 'OS', 'Motif échec', 'Source'], ...rows]);
+    recordSecurityExport(isFail ? 'ECHECS_CSV' : 'CONNEXIONS_CSV', rows.length).catch(() => {});
+  },
 };
 
 // ==================== ROUTER & RENDER ====================
@@ -1844,9 +2060,20 @@ const VIEWS = {
     if (arg && SA_PRO_MODULES.some(m => m.key === arg)) saProState.tab = arg;
     return renderSaProView(saProState, SA, role(), db.user?.id);
   },
+  authsec: (arg, arg2) => {
+    if (arg === 'user' && arg2) {
+      authSecState.activeUserId = arg2;
+    } else if (arg && AUTH_SEC_TABS.some(t => t.key === arg)) {
+      authSecState.tab = arg;
+      authSecState.activeUserId = '';
+    } else {
+      authSecState.activeUserId = '';
+    }
+    return renderAuthSecurityView(authSecState, SA, role(), db.user?.id);
+  },
 };
 
-const TITLES = { client: 'Fiche client', compte: 'Compte d\'épargne', pret: 'Dossier crédit', entreprise: 'Entreprise' };
+const TITLES = { client: 'Fiche client', compte: 'Compte d\'épargne', pret: 'Dossier crédit', entreprise: 'Entreprise', authsec: 'Sécurité Auth' };
 
 function render() {
   theme();
@@ -1859,6 +2086,7 @@ function render() {
   let key = Object.prototype.hasOwnProperty.call(VIEWS, parts[0]) ? parts[0] : 'dashboard';
   if (!ACCESS[key] || !ACCESS[key].includes(role())) key = 'dashboard';
   const arg = parts[1] || '';
+  const arg2 = parts[2] || '';
   const cur = { client: 'clients', compte: 'comptes', pret: 'prets', entreprise: 'entreprises' }[key] || key;
   const nav = NAV_ALL.filter(n => n[3].includes(role()));
   const un = unread();
@@ -1881,7 +2109,7 @@ function render() {
     : '';
   const noticesHtml = (!isSA() && activeNotices) ? renderTenantNoticesBanner(activeNotices) : '';
 
-  const content = VIEWS[key](arg);
+  const content = VIEWS[key](arg, arg2);
   app.innerHTML = `
     <aside class="side">${brand}${nav.map(n => link(n, true)).join('')}<div class="me">${esc(db.user.nom_complet || db.user.username)}<br>${esc(ROLE_LBL[role()] || '')}</div></aside>
     <main>
@@ -1981,6 +2209,22 @@ document.addEventListener('input', e => {
     return;
   }
 
+  if (t.dataset?.authsecf) {
+    const k = t.dataset.authsecf;
+    const pos = typeof t.selectionStart === 'number' ? t.selectionStart : null;
+    authSecState[k] = t.value;
+    if (k.startsWith('log')) { authSecState.logPage = 1; authSecState.failPage = 1; }
+    render();
+    const el = document.querySelector(`[data-authsecf="${k}"]`);
+    if (el) {
+      el.focus();
+      if (pos !== null && typeof el.setSelectionRange === 'function') {
+        try { el.setSelectionRange(pos, pos); } catch { /* ignore */ }
+      }
+    }
+    return;
+  }
+
   const n = t.dataset?.f;
   if (!n) return;
   if (n === 'theme') { localStorage.setItem('ayf_theme', t.value); return theme(); }
@@ -2049,8 +2293,11 @@ window.addEventListener('DOMContentLoaded', async () => {
   if (ok) {
     sbOnAuth(ev => {
       if (ev === 'PASSWORD_RECOVERY') setTimeout(() => ACT.newpw(), 300);
+      if (ev === 'TOKEN_REFRESHED' && db.user && !db.offlineMode) {
+        notifyAuthEvent('session_refresh').catch(() => {});
+      }
       if (ev === 'SIGNED_OUT' && db.user && !db.offlineMode) {
-        setTimeout(() => { unsubscribe(); db = EMPTY(); render(); }, 0);
+        setTimeout(() => { stopAuthHeartbeat(); unsubscribe(); db = EMPTY(); render(); }, 0);
       }
     });
   }

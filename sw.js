@@ -1,7 +1,7 @@
 /* AYIFIN 8.0 — Service Worker Offline First
    Met en cache l'App Shell modulaire pour démarrage hors ligne.
    Ne met JAMAIS en cache les appels API/Auth/Realtime/Storage Supabase. */
-const CACHE = 'ayifin-v8.0.2';
+const CACHE = 'ayifin-v8.0.3';
 const SHELL = [
   './',
   './index.html',
@@ -23,12 +23,15 @@ const SHELL = [
   './js/reports.js',
   './js/sa-pro-logic.js',
   './js/sa-pro-client.js',
+  './js/auth-security-logic.js',
+  './js/auth-security-client.js',
   './js/views-dashboard.js',
   './js/views-clients.js',
   './js/views-accounts.js',
   './js/views-loans.js',
   './js/views-admin.js',
   './js/views-sa-pro.js',
+  './js/views-auth-security.js',
   './js/main.js',
 ];
 

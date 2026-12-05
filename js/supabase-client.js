@@ -21,8 +21,57 @@ export function initSupabase() {
   return true;
 }
 
+let edgeLoginMonitorStatus = 'UNKNOWN';
+
+export function getEdgeLoginStatus() {
+  return edgeLoginMonitorStatus;
+}
+
 export async function sbSignIn(email, password) {
   if (!sb) throw new Error('Supabase non initialisé');
+
+  // 1. Tenter la connexion via l'Edge Function auth-login-monitor (journalisation IP/UA + alertes serveur)
+  try {
+    const res = await fetch(`${SUPABASE_URL}/functions/v1/auth-login-monitor`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: SUPABASE_ANON_KEY,
+        Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+      },
+      body: JSON.stringify({ email, password }),
+    });
+
+    if (res.status !== 404 && res.status !== 502 && res.status !== 503) {
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        edgeLoginMonitorStatus = 'ACTIVE';
+        throw new Error(payload?.error || 'Email ou mot de passe incorrect.');
+      }
+      if (payload?.session?.access_token && payload?.session?.refresh_token) {
+        const { data: setData, error: setErr } = await sb.auth.setSession({
+          access_token: payload.session.access_token,
+          refresh_token: payload.session.refresh_token,
+        });
+        if (setErr) throw setErr;
+        try {
+          if (payload.ayifin_session_id) {
+            sessionStorage.setItem('ayf_auth_sec_sid', String(payload.ayifin_session_id));
+            sessionStorage.setItem('ayf_auth_sec_edge_verified', '1');
+          }
+        } catch { /* ignore */ }
+        edgeLoginMonitorStatus = 'ACTIVE';
+        return { ...setData, ayifin_session_id: payload.ayifin_session_id || null, verifiedByEdge: true };
+      }
+    }
+    edgeLoginMonitorStatus = 'FALLBACK';
+  } catch (err) {
+    // Si l'erreur provient d'un rejet explicite d'identifiants (401/400/403), ne jamais contourner
+    if (edgeLoginMonitorStatus === 'ACTIVE') throw err;
+    edgeLoginMonitorStatus = 'FALLBACK';
+  }
+
+  // 2. Repli transparent uniquement si auth-login-monitor n'est pas encore déployée sur Supabase
   const { data, error } = await sb.auth.signInWithPassword({ email, password });
   if (error) throw error;
   return data;

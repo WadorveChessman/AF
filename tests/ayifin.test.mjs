@@ -506,3 +506,180 @@ test('AYIFIN_SUPERADMIN_PRO_MIGRATION.sql satisfies strict non-destructive and R
   }
 });
 
+import {
+  aggregateDevicesAndIps,
+  AUTH_SEC_TABS,
+  build14DayAuthSeries,
+  buildUserSecurityProfile,
+  canAccessAuthSecurity,
+  computeAuthSecurityStats,
+  computeEffectiveSessionStatus,
+  filterAuthLogs,
+  maskEmail,
+  parseUserAgent,
+} from '../js/auth-security-logic.js';
+import { renderAuthSecurityView } from '../js/views-auth-security.js';
+
+test('Auth Security logic parses User-Agent, masks emails, enforces role guard, and computes session lifecycles', () => {
+  assert.equal(canAccessAuthSecurity('SUPERADMIN'), true);
+  assert.equal(canAccessAuthSecurity('ADMIN'), false);
+  assert.equal(canAccessAuthSecurity('AGENT'), false);
+  assert.equal(canAccessAuthSecurity('CAISSIER'), false);
+
+  assert.equal(maskEmail('admin@ayifin.ht'), 'ad***@ayifin.ht');
+  assert.equal(maskEmail('a@test.ht'), 'a***@test.ht');
+
+  const mobile = parseUserAgent('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1');
+  assert.equal(mobile.device_type, 'MOBILE');
+  assert.equal(mobile.os, 'iOS');
+  assert.equal(mobile.browser, 'Apple Safari');
+
+  const desktop = parseUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0.0.0 Safari/537.36 Edg/125.0.0.0');
+  assert.equal(desktop.device_type, 'DESKTOP');
+  assert.equal(desktop.os, 'Windows');
+  assert.equal(desktop.browser, 'Microsoft Edge');
+
+  const nowMs = Date.parse('2026-12-05T12:00:00Z');
+  const settings = { session_idle_minutes: 30, session_max_hours: 24 };
+  assert.equal(computeEffectiveSessionStatus({ statut: 'ACTIVE', started_at: '2026-12-05T11:30:00Z', last_seen_at: '2026-12-05T11:50:00Z' }, settings, nowMs), 'ACTIVE');
+  assert.equal(computeEffectiveSessionStatus({ statut: 'ACTIVE', started_at: '2026-12-05T10:00:00Z', last_seen_at: '2026-12-05T11:00:00Z' }, settings, nowMs), 'INACTIVE');
+  assert.equal(computeEffectiveSessionStatus({ statut: 'ACTIVE', started_at: '2026-12-04T09:00:00Z', last_seen_at: '2026-12-05T11:55:00Z' }, settings, nowMs), 'EXPIREE');
+  assert.equal(computeEffectiveSessionStatus({ statut: 'REVOQUEE', started_at: '2026-12-05T11:00:00Z', last_seen_at: '2026-12-05T11:55:00Z' }, settings, nowMs), 'REVOQUEE');
+});
+
+test('Auth Security logic computes stats, 14-day series, IP/device aggregations, filters, and user security profiles', () => {
+  const nowMs = Date.parse('2026-12-05T15:00:00Z');
+  const logs = [
+    { id: 'l1', user_id: 'u1', entreprise_id: 'e1', event_type: 'CONNEXION_REUSSIE', success: true, user_nom: 'Jean Admin', email_masked: 'je***@caisse.ht', ip_address: '190.115.10.1', browser: 'Google Chrome', os: 'Windows', device_type: 'DESKTOP', created_at: '2026-12-05T14:30:00Z' },
+    { id: 'l2', user_id: 'u1', entreprise_id: 'e1', event_type: 'CONNEXION_ECHOUEE', success: false, user_nom: 'Jean Admin', email_masked: 'je***@caisse.ht', ip_address: '190.115.10.2', browser: 'Mozilla Firefox', os: 'Android', device_type: 'MOBILE', failure_reason: 'IDENTIFIANTS_INVALIDES', created_at: '2026-12-05T13:00:00Z' },
+    { id: 'l3', user_id: 'u2', entreprise_id: 'e2', event_type: 'CHANGEMENT_MDP', success: true, user_nom: 'Claire Agent', email_masked: 'cl***@micro.ht', ip_address: '190.115.10.1', browser: 'Apple Safari', os: 'iOS', device_type: 'MOBILE', created_at: '2026-12-03T10:00:00Z' },
+  ];
+  const sessions = [
+    { id: 's1', user_id: 'u1', entreprise_id: 'e1', statut: 'ACTIVE', ip_address: '190.115.10.1', browser: 'Google Chrome', os: 'Windows', device_type: 'DESKTOP', started_at: '2026-12-05T14:30:00Z', last_seen_at: '2026-12-05T14:55:00Z' },
+  ];
+  const alerts = [
+    { id: 'al1', user_id: 'u1', entreprise_id: 'e1', rule_code: 'NOUVELLE_IP', severite: 'ELEVEE', statut: 'OUVERTE', titre: 'Nouvelle IP', ip_address: '190.115.10.2', created_at: '2026-12-05T13:05:00Z' },
+  ];
+  const authUsers = [
+    { id: 'u1', created_at: '2026-01-10T00:00:00Z', last_sign_in_at: '2026-12-05T14:30:00Z', banned_until: null },
+  ];
+
+  const stats = computeAuthSecurityStats(logs, sessions, alerts, authUsers, { session_idle_minutes: 30, session_max_hours: 24 }, '2026-12-05', nowMs);
+  assert.equal(stats.todaySuccess, 1);
+  assert.equal(stats.todayFailed, 1);
+  assert.equal(stats.activeSessionsCount, 1);
+  assert.equal(stats.connectedUsersCount, 1);
+  assert.equal(stats.openAlertsCount, 1);
+  assert.equal(stats.passwordChanges30d, 1);
+
+  const series = build14DayAuthSeries(logs, '2026-12-05');
+  assert.equal(series.dates.length, 14);
+  assert.equal(series.successCounts[13], 1);
+  assert.equal(series.failedCounts[13], 1);
+
+  const failedOnly = filterAuthLogs(logs, { outcome: 'failed', period: 'today', query: '190.115.10.2' }, nowMs);
+  assert.equal(failedOnly.length, 1);
+  assert.equal(failedOnly[0].id, 'l2');
+
+  const agg = aggregateDevicesAndIps(logs, sessions);
+  assert.equal(agg.ips.length, 2);
+  assert.equal(agg.devices.length, 3);
+
+  const prof = buildUserSecurityProfile(
+    { id: 'u1', entreprise_id: 'e1', nom_complet: 'Jean Admin', email: 'jean@caisse.ht', role: 'ADMIN', actif: true },
+    authUsers[0],
+    logs,
+    sessions,
+    alerts,
+    [{ id: 'e1', nom: 'Caisse Sud' }],
+    {},
+    nowMs,
+  );
+  assert.equal(prof.successCount, 1);
+  assert.equal(prof.failedCount, 1);
+  assert.equal(prof.ips.length, 2);
+  assert.equal(prof.activeSessionsCount, 1);
+});
+
+test('Auth Security Center views render all 8 tabs + user profile cleanly and deny non-SUPERADMIN roles', () => {
+  for (const r of ['ADMIN', 'AGENT', 'CAISSIER']) {
+    const denied = renderAuthSecurityView({ tab: 'overview' }, { entreprises: [], users: [] }, r, 'u1');
+    assert.match(denied, /réservé au SUPERADMIN/);
+  }
+
+  const SA = {
+    entreprises: [{ id: 'e1', nom: 'Caisse Test' }],
+    users: [{ id: 'u1', entreprise_id: 'e1', nom_complet: 'Agent Test', email: 'agent@test.ht', role: 'AGENT', actif: true }],
+  };
+  const emptyState = {
+    schemaReady: false,
+    edgeDeployed: false,
+    tab: 'overview',
+    activeUserId: '',
+    settings: { retention_jours: 90 },
+    logs: [],
+    sessions: [],
+    alerts: [],
+    authUsers: [],
+  };
+
+  for (const t of AUTH_SEC_TABS) {
+    const html = renderAuthSecurityView({ ...emptyState, tab: t.key }, SA, 'SUPERADMIN', 'sa1');
+    assert.match(html, /CENTRE DE SÉCURITÉ SUPABASE AUTH/);
+    assert.match(html, /AYIFIN_AUTH_SECURITY_MIGRATION\.sql/);
+  }
+
+  const userHtml = renderAuthSecurityView({ ...emptyState, activeUserId: 'u1' }, SA, 'SUPERADMIN', 'sa1');
+  assert.match(userHtml, /Agent Test/);
+  assert.match(userHtml, /Bloquer l'accès Supabase Auth/);
+});
+
+test('AYIFIN_AUTH_SECURITY_MIGRATION.sql, Edge Functions, and client files contain zero secret leaks and enforce strict security rules', () => {
+  const sqlRaw = fs.readFileSync(path.resolve('AYIFIN_AUTH_SECURITY_MIGRATION.sql'), 'utf8');
+  const sqlCode = sqlRaw
+    .split('\n')
+    .filter(line => !line.trim().startsWith('--'))
+    .join('\n')
+    .toLowerCase();
+
+  for (const forbidden of [
+    /\bdrop\s+table\b/,
+    /\bdrop\s+column\b/,
+    /\btruncate\b/,
+    /\bdrop\s+policy\b/,
+    /\bdrop\s+function\b/,
+    /service_role/,
+  ]) {
+    assert.equal(forbidden.test(sqlCode), false, `SQL interdit détecté : ${forbidden}`);
+  }
+
+  const alterMatches = [...sqlCode.matchAll(/alter\s+table\s+(?:public\.)?([a-z0-9_]+)/g)].map(m => m[1]);
+  assert.equal(alterMatches.length, 4);
+  for (const tbl of alterMatches) {
+    assert.ok(tbl.startsWith('sa_pro_auth_'), `Table non préfixée sa_pro_auth_ : ${tbl}`);
+  }
+
+  // Aucune exposition de service_role côté navigateur
+  for (const clientFile of [
+    'js/supabase-client.js',
+    'js/auth-security-client.js',
+    'js/auth-security-logic.js',
+    'js/views-auth-security.js',
+    'js/main.js',
+  ]) {
+    const src = fs.readFileSync(path.resolve(clientFile), 'utf8');
+    assert.equal(/service_role|SUPABASE_SERVICE_ROLE_KEY/i.test(src), false, `Fuite potentielle service_role dans ${clientFile}`);
+  }
+
+  // Vérifier les contrôles de sécurité dans les Edge Functions
+  const loginEdge = fs.readFileSync(path.resolve('supabase/functions/auth-login-monitor/index.ts'), 'utf8');
+  assert.match(loginEdge, /signInWithPassword/);
+  assert.equal(/password\s*:|access_token\s*:|refresh_token\s*:/.test(loginEdge.slice(loginEdge.indexOf('sa_pro_auth_logs'))), false);
+
+  const adminEdge = fs.readFileSync(path.resolve('supabase/functions/auth-security-admin/index.ts'), 'utf8');
+  assert.match(adminEdge, /auth\.getUser\(\)/);
+  assert.match(adminEdge, /caller\.role === 'SUPERADMIN' && caller\.entreprise_id === null/);
+  assert.match(adminEdge, /updateUserById/);
+});
+
+

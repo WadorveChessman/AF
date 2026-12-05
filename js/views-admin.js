@@ -28,8 +28,10 @@ export function renderNotificationsView(db, syncState) {
 export const userRowHtml = (u, showEnt, SA, currentUid) => {
   const ent = showEnt ? SA.entreprises.find(x => x.id === u.entreprise_id) : null;
   const me = u.id === currentUid;
+  const secLink = showEnt ? `<a class="btn sm alt" href="#/authsec/user/${esc(u.id)}">Sécurité Auth</a>` : '';
+  const manageBtns = me || u.role === 'SUPERADMIN' ? '' : `<button class="btn sm alt" data-a="uedit" data-id="${esc(u.id)}">Modifier</button><button class="btn sm ${u.actif ? 'del' : ''}" data-a="utoggle" data-id="${esc(u.id)}">${u.actif ? 'Désactiver' : 'Activer'}</button>`;
   return `<div class="row wrap"><div class="who">${avatarHtml(u)}<div><b>${esc(u.nom_complet || u.username)}</b>${me ? '<span class="badge blue">VOUS</span>' : ''}<span class="badge">${esc(ROLE_LBL[u.role] || u.role)}</span>${statutBadge(u.actif ? 'ACTIF' : 'SUSPENDU')}<small>${esc(u.email || u.username)}${ent ? ' · ' + esc(ent.nom) : ''}${u.telephone ? ' · ' + esc(u.telephone) : ''}</small></div></div>
-  ${me || u.role === 'SUPERADMIN' ? '' : `<div class="acts" style="margin:0"><button class="btn sm alt" data-a="uedit" data-id="${esc(u.id)}">Modifier</button><button class="btn sm ${u.actif ? 'del' : ''}" data-a="utoggle" data-id="${esc(u.id)}">${u.actif ? 'Désactiver' : 'Activer'}</button></div>`}</div>`;
+  ${(secLink || manageBtns) ? `<div class="acts" style="margin:0">${secLink}${manageBtns}</div>` : ''}</div>`;
 };
 
 export function renderUsersView(db, SA, role, F) {
