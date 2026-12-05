@@ -179,6 +179,8 @@ export async function loadAuthSecurityData(recordVisit = false) {
   return {
     schemaReady: !anyMissing,
     edgeDeployed: Boolean(edgeRes?.ok && edgeRes?.edge_deployed),
+    edgeError: edgeRes?.ok ? '' : (edgeRes?.error || ''),
+    edgeStatus: edgeRes?.status || 0,
     settings: setRes.rows[0] || {
       id: 'default',
       session_idle_minutes: 30,

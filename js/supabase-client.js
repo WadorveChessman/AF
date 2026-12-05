@@ -44,11 +44,15 @@ export async function sbSignIn(email, password) {
 
     if (res.status !== 404 && res.status !== 502 && res.status !== 503) {
       const payload = await res.json().catch(() => ({}));
+      const isEdgeAuthRejection = Boolean(payload?.code) || res.status === 400;
       if (!res.ok) {
-        edgeLoginMonitorStatus = 'ACTIVE';
-        throw new Error(payload?.error || 'Email ou mot de passe incorrect.');
-      }
-      if (payload?.session?.access_token && payload?.session?.refresh_token) {
+        if (isEdgeAuthRejection) {
+          edgeLoginMonitorStatus = 'ACTIVE';
+          throw new Error(payload?.error || 'Email ou mot de passe incorrect.');
+        }
+        // Ex. 401 "Invalid JWT" de la passerelle Supabase si --no-verify-jwt a été oublié : ne pas bloquer la connexion
+        edgeLoginMonitorStatus = 'NO_VERIFY_JWT_MISSING';
+      } else if (payload?.session?.access_token && payload?.session?.refresh_token) {
         const { data: setData, error: setErr } = await sb.auth.setSession({
           access_token: payload.session.access_token,
           refresh_token: payload.session.refresh_token,

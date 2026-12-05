@@ -101,6 +101,8 @@ let saProState = {
 const EMPTY_AUTH_SEC = () => ({
   schemaReady: false,
   edgeDeployed: false,
+  edgeError: '',
+  edgeStatus: 0,
   tab: 'overview',
   activeUserId: '',
   selectedAuthUser: null,

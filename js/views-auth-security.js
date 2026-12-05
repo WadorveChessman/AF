@@ -578,7 +578,7 @@ export function renderAuthSecurityView(state, SA, role, currentUid) {
     : '';
 
   const edgeBanner = !state.edgeDeployed
-    ? `<div class="alert warning"><b>Edge Functions non détectées ou hors ligne :</b> Déployez <code>auth-login-monitor</code> et <code>auth-security-admin</code> sur Supabase pour activer la capture d'IP côté serveur, l'audit des tentatives échouées, la synchronisation <code>auth.users</code> et la révocation distante.</div>`
+    ? `<div class="alert warning"><b>Edge Functions non détectées ou hors ligne${state.edgeStatus ? ` (HTTP ${esc(String(state.edgeStatus))})` : ''} :</b> ${state.edgeError ? `${esc(state.edgeError)} — ` : ''}Déployez <code>auth-login-monitor</code> (avec <code>--no-verify-jwt</code>) et <code>auth-security-admin</code> sur votre projet Supabase pour activer la capture d'IP côté serveur, l'audit des tentatives échouées, la synchronisation <code>auth.users</code> et la révocation distante.</div>`
     : '';
 
   const header = `<div class="bar">
