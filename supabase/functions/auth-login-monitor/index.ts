@@ -88,8 +88,15 @@ async function sha256Hex(value: string): Promise<string> {
   return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
-function classifyAuthFailure(message: string): { code: string; publicMsg: string } {
+function classifyAuthFailure(message: string): { code: string; publicMsg: string; status?: number } {
   const m = String(message || '').toLowerCase();
+  if (m.includes('legacy api keys') || m.includes('invalid api key')) {
+    return {
+      code: 'CONFIG_CLE_API_EDGE',
+      publicMsg: 'Clé API Edge Function invalide ou Legacy désactivée.',
+      status: 500,
+    };
+  }
   if (m.includes('banned') || m.includes('suspend')) {
     return {
       code: 'COMPTE_BANNI_AUTH',
@@ -184,8 +191,8 @@ Deno.serve(async (req) => {
 
   try {
     const url = Deno.env.get('SUPABASE_URL')!;
-    const anonKey = Deno.env.get('SUPABASE_ANON_KEY')!;
-    const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
+    const anonKey = Deno.env.get('AYIFIN_ANON_KEY') || req.headers.get('apikey') || Deno.env.get('SUPABASE_ANON_KEY')!;
+    const serviceKey = Deno.env.get('AYIFIN_SERVICE_ROLE_KEY') || Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
 
     const body = await req.json().catch(() => ({}));
     const email = String(body?.email || '').trim().toLowerCase();
@@ -231,6 +238,9 @@ Deno.serve(async (req) => {
 
     if (authErr || !authData?.session || !authData?.user) {
       const fail = classifyAuthFailure(authErr?.message || '');
+      if (fail.status === 500) {
+        return jsonResp({ error: `${fail.publicMsg} (${authErr?.message || ''})`, code: fail.code }, 500);
+      }
 
       // Rapprochement interne (uniquement pour audit SUPERADMIN, jamais exposé dans la réponse HTTP)
       const { data: matchedUser } = await adminClient

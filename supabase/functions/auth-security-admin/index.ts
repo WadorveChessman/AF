@@ -124,8 +124,8 @@ Deno.serve(async (req) => {
 
   try {
     const url = Deno.env.get('SUPABASE_URL')!;
-    const anonKey = Deno.env.get('SUPABASE_ANON_KEY')!;
-    const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
+    const anonKey = Deno.env.get('AYIFIN_ANON_KEY') || req.headers.get('apikey') || Deno.env.get('SUPABASE_ANON_KEY')!;
+    const serviceKey = Deno.env.get('AYIFIN_SERVICE_ROLE_KEY') || Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
     const authHeader = req.headers.get('Authorization') || '';
 
     if (!authHeader.startsWith('Bearer ')) {
@@ -142,7 +142,7 @@ Deno.serve(async (req) => {
 
     const { data: authData, error: authErr } = await userClient.auth.getUser();
     if (authErr || !authData?.user) {
-      return jsonResp({ error: 'Session invalide ou expirée' }, 401);
+      return jsonResp({ error: `Session invalide ou expirée (${authErr?.message || 'getUser'})` }, 401);
     }
 
     const uid = authData.user.id;
@@ -152,8 +152,14 @@ Deno.serve(async (req) => {
       .eq('id', uid)
       .maybeSingle();
 
-    if (callerErr || !caller || !caller.actif) {
-      return jsonResp({ error: 'Compte utilisateur introuvable ou désactivé' }, 403);
+    if (callerErr) {
+      return jsonResp({
+        error: `Erreur clé serveur Edge Function (${callerErr.message}). Si les clés Legacy sont désactivées sur Supabase, configurez le secret AYIFIN_SERVICE_ROLE_KEY avec votre clé sb_secret_...`,
+      }, 500);
+    }
+
+    if (!caller || !caller.actif) {
+      return jsonResp({ error: `Compte utilisateur introuvable ou désactivé (uid: ${uid})` }, 403);
     }
 
     const body = await req.json().catch(() => ({}));

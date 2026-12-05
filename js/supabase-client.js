@@ -44,7 +44,7 @@ export async function sbSignIn(email, password) {
 
     if (res.status !== 404 && res.status !== 502 && res.status !== 503) {
       const payload = await res.json().catch(() => ({}));
-      const isEdgeAuthRejection = Boolean(payload?.code) || res.status === 400;
+      const isEdgeAuthRejection = res.status < 500 && (Boolean(payload?.code) || res.status === 400);
       if (!res.ok) {
         if (isEdgeAuthRejection) {
           edgeLoginMonitorStatus = 'ACTIVE';
