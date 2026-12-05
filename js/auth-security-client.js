@@ -176,10 +176,20 @@ export async function loadAuthSecurityData(recordVisit = false) {
 
   const anyMissing = [setRes, logRes, sessRes, alRes].some(r => r.missing);
 
+  const edgeOk = Boolean(edgeRes?.ok && edgeRes?.edge_deployed);
+  let edgeError = '';
+  if (!edgeOk) {
+    if (edgeRes?.ok && !edgeRes?.edge_deployed) {
+      edgeError = 'La fonction auth-security-admin répond mais exécute encore le modèle par défaut (« Hello ... ») : remplacez son code par celui de supabase/functions/auth-security-admin/index.ts.';
+    } else {
+      edgeError = edgeRes?.error || '';
+    }
+  }
+
   return {
     schemaReady: !anyMissing,
-    edgeDeployed: Boolean(edgeRes?.ok && edgeRes?.edge_deployed),
-    edgeError: edgeRes?.ok ? '' : (edgeRes?.error || ''),
+    edgeDeployed: edgeOk,
+    edgeError,
     edgeStatus: edgeRes?.status || 0,
     settings: setRes.rows[0] || {
       id: 'default',
