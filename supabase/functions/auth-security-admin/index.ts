@@ -125,7 +125,13 @@ Deno.serve(async (req) => {
   try {
     const url = Deno.env.get('SUPABASE_URL')!;
     const anonKey = Deno.env.get('AYIFIN_ANON_KEY') || req.headers.get('apikey') || Deno.env.get('SUPABASE_ANON_KEY')!;
-    const serviceKey = Deno.env.get('AYIFIN_SERVICE_ROLE_KEY') || Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
+    const customServiceKey = Deno.env.get('AYIFIN_SERVICE_ROLE_KEY') || '';
+    if (customServiceKey.startsWith('sb_publishable_')) {
+      return jsonResp({
+        error: 'Le secret AYIFIN_SERVICE_ROLE_KEY contient une clé publique (sb_publishable_...) au lieu de la clé secrète (sb_secret_...). Corrigez ce secret dans Supabase → Edge Functions → Secrets.',
+      }, 500);
+    }
+    const serviceKey = customServiceKey || Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
     const authHeader = req.headers.get('Authorization') || '';
 
     if (!authHeader.startsWith('Bearer ')) {
@@ -154,7 +160,7 @@ Deno.serve(async (req) => {
 
     if (callerErr) {
       return jsonResp({
-        error: `Erreur clé serveur Edge Function (${callerErr.message}). Si les clés Legacy sont désactivées sur Supabase, configurez le secret AYIFIN_SERVICE_ROLE_KEY avec votre clé sb_secret_...`,
+        error: `Erreur PostgreSQL/Edge (${callerErr.message}). Exécutez dans SQL Editor : GRANT USAGE ON SCHEMA public TO service_role; GRANT SELECT, UPDATE ON public.users TO service_role; GRANT INSERT ON public.audit_log TO service_role; GRANT ALL ON public.sa_pro_auth_settings, public.sa_pro_auth_logs, public.sa_pro_auth_sessions, public.sa_pro_auth_alerts TO service_role;`,
       }, 500);
     }
 

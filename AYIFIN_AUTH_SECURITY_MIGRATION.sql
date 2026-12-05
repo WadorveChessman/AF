@@ -331,6 +331,16 @@ grant select on public.sa_pro_auth_logs to authenticated;
 grant select, update on public.sa_pro_auth_sessions to authenticated;
 grant select, update on public.sa_pro_auth_alerts to authenticated;
 
+grant usage on schema public to service_role;
+grant select, insert, update, delete on
+  public.sa_pro_auth_settings,
+  public.sa_pro_auth_logs,
+  public.sa_pro_auth_sessions,
+  public.sa_pro_auth_alerts
+to service_role;
+grant select, update on public.users to service_role;
+grant insert on public.audit_log to service_role;
+
 revoke all on function
   public.sa_pro_auth_touch_updated_at(),
   public.sa_pro_auth_my_session_status(uuid),

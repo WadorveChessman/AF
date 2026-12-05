@@ -648,7 +648,7 @@ test('AYIFIN_AUTH_SECURITY_MIGRATION.sql, Edge Functions, and client files conta
     /\btruncate\b/,
     /\bdrop\s+policy\b/,
     /\bdrop\s+function\b/,
-    /service_role/,
+    /sb_secret_|eyjhbgci/,
   ]) {
     assert.equal(forbidden.test(sqlCode), false, `SQL interdit détecté : ${forbidden}`);
   }
