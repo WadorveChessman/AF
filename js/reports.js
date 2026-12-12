@@ -1,6 +1,7 @@
 import { computeCaisse, computeGlobalStats, computePAR, daysBetween, inPeriod, r2 } from './finance.js';
 import { openDocPreview } from './documents.js';
-import { sb, sbRpc } from './supabase-client.js';
+import { auditFinancialAnomalies, RECON_LABELS, RECON_STATUS } from './reconciliation.js';
+import { sb } from './supabase-client.js';
 import { empty, errMsg, esc, exportCsv, exportExcelHtml, fd, fdt, iso, money, statutBadge, toast, today } from './utils.js';
 
 export const REPORT_STATE = {
@@ -9,6 +10,7 @@ export const REPORT_STATE = {
   start: iso(new Date(new Date().getFullYear(), new Date().getMonth(), 1)),
   end: today(),
   userId: '',
+  reconFilter: 'TOUS',
 };
 
 export function applyPreset(preset) {
@@ -34,7 +36,7 @@ export function applyPreset(preset) {
   }
 }
 
-function getCashMovements(db, start, end, userId = '') {
+export function getCashMovements(db, start, end, userId = '') {
   const inP = d => (!start && !end) || inPeriod(d, start, end);
   const byU = u => !userId || u === userId;
 
@@ -43,7 +45,7 @@ function getCashMovements(db, start, end, userId = '') {
   const payPeriod = db.paiements_pret.filter(p => inP(p.date_paiement || p.created_at) && byU(p.created_by));
   const decPeriod = db.prets.filter(
     p => ['EN_COURS', 'RETARD', 'REMBOURSE'].includes(p.statut)
-      && inP(p.date_decaissement || p.date_debut)
+      && inP(p.date_decaissement || p.date_debut || p.created_at)
       && byU(p.approved_by || p.created_by)
   );
   const fraisTrx = db.transactions.filter(t => t.type_transaction === 'FRAIS' && inP(t.date_transaction) && byU(t.created_by));
@@ -56,7 +58,7 @@ function getCashMovements(db, start, end, userId = '') {
     const payBefore = db.paiements_pret.filter(p => String(p.date_paiement || p.created_at || '').slice(0, 10) < start);
     const decBefore = db.prets.filter(
       p => ['EN_COURS', 'RETARD', 'REMBOURSE'].includes(p.statut)
-        && String(p.date_decaissement || p.date_debut || '').slice(0, 10) < start
+        && String(p.date_decaissement || p.date_debut || p.created_at || '').slice(0, 10) < start
     );
     soldeInitial = computeCaisse(depBefore, retBefore, decBefore, payBefore);
   }
@@ -80,21 +82,26 @@ function getCashMovements(db, start, end, userId = '') {
   };
 }
 
-export function renderReportsView(db) {
-  const { tab, preset, start, end, userId } = REPORT_STATE;
+export function renderReportsView(db, syncState = null, userRole = '') {
+  const { preset, start, end, userId, reconFilter } = REPORT_STATE;
+  const isAdmin = userRole === 'ADMIN';
+  const tab = (!isAdmin && REPORT_STATE.tab === 'reconciliation') ? 'caisse' : REPORT_STATE.tab;
   const userOpts = `<option value="">Tous les utilisateurs</option>`
     + (db.users || []).map(u => `<option value="${esc(u.id)}" ${userId === u.id ? 'selected' : ''}>${esc(u.nom_complet || u.username)} (${esc(u.role)})</option>`).join('');
 
+  const tabItems = [
+    ['caisse', 'Rapports de caisse'],
+    ['epargne', 'Rapports d\'épargne'],
+    ['credit', 'Rapports de crédit & PAR'],
+    ['admin', 'Rapports administratifs'],
+  ];
+  if (isAdmin) tabItems.push(['reconciliation', 'Rapprochement & Intégrité']);
+
   const filterBar = `<div class="card">
     <div class="tabs">
-      ${[
-        ['caisse', 'Rapports de caisse'],
-        ['epargne', 'Rapports d\'épargne'],
-        ['credit', 'Rapports de crédit & PAR'],
-        ['admin', 'Rapports administratifs'],
-      ].map(([k, l]) => `<button type="button" class="tab-btn ${tab === k ? 'on' : ''}" data-rtab="${k}">${l}</button>`).join('')}
+      ${tabItems.map(([k, l]) => `<button type="button" class="tab-btn ${tab === k ? 'on' : ''}" data-rtab="${k}">${l}</button>`).join('')}
     </div>
-    <div class="bar" style="margin-bottom:0">
+    ${tab !== 'reconciliation' ? `<div class="bar" style="margin-bottom:0">
       <select data-rfilter="preset">
         <option value="day" ${preset === 'day' ? 'selected' : ''}>Aujourd'hui (Journalier)</option>
         <option value="week" ${preset === 'week' ? 'selected' : ''}>7 derniers jours (Hebdo)</option>
@@ -106,7 +113,7 @@ export function renderReportsView(db) {
       <input type="date" data-rfilter="start" value="${esc(start)}">
       <input type="date" data-rfilter="end" value="${esc(end)}">
       <select data-rfilter="userId">${userOpts}</select>
-    </div>
+    </div>` : ''}
   </div>`;
 
   let body = '';
@@ -204,6 +211,57 @@ export function renderReportsView(db) {
         return `<div class="row"><div><b>${esc(p.numero_pret)}</b> — ${esc(cl?.nom_complet || '?')}<small>Agent : ${esc(ag ? (ag.nom_complet || ag.username) : '—')}</small></div><div class="amt red">${money(p.solde_restant)}</div></div>`;
       }).join('') || empty('Aucun crédit en retard')}
     </div>`;
+  } else if (tab === 'reconciliation' && isAdmin) {
+    const audit = auditFinancialAnomalies(db, syncState?.outbox || []);
+    const rec = audit.reconciliation;
+    const fStat = reconFilter || 'TOUS';
+    const rows = rec.comptes.filter(r => fStat === 'TOUS' || r.statut_rapprochement === fStat);
+    const badgeCls = st => ({
+      [RECON_STATUS.CONFORME]: 'green',
+      [RECON_STATUS.ECART_DETECTE]: 'red',
+      [RECON_STATUS.VERIFICATION_NECESSAIRE]: 'or',
+      [RECON_STATUS.DONNEES_INSUFFISANTES]: '',
+    }[st] || '');
+
+    body = `<div class="kpi">
+      <div class="card"><small>Comptes examinés</small><b class="n">${rec.total_comptes}</b><small>Contrôle : ${fdt(rec.checked_at)}</small></div>
+      <div class="card"><small>Conformes</small><b class="n green">${rec.conformes}</b></div>
+      <div class="card"><small>Écarts détectés</small><b class="n ${rec.ecarts ? 'red' : 'green'}">${rec.ecarts}</b><small>Écart cumulé : ${money(rec.total_ecart_absolu)}</small></div>
+      <div class="card"><small>Vérif. / Données insuf.</small><b class="n ${(rec.verifications + rec.insuffisants) ? 'or' : 'green'}">${rec.verifications} / ${rec.insuffisants}</b></div>
+    </div>
+    ${audit.count ? `<div class="card">
+      <h3 style="margin-top:0">Anomalies financières détectées (${audit.count}) — Audit en lecture seule</h3>
+      <small style="margin-bottom:8px">Aucune écriture historique n'est modifiée automatiquement. Chaque correction exige une validation manuelle motivée.</small>
+      ${audit.anomalies.slice(0, 20).map(a => `<div class="row"><div><b>${esc(a.categorie)}</b> <span class="badge ${a.severite === 'CRITIQUE' ? 'red' : 'or'}">${esc(a.severite)}</span><small style="color:var(--tx)">${esc(a.message)}</small></div></div>`).join('')}
+    </div>` : '<div class="alert success">Aucune anomalie comptable détectée sur les comptes, prêts et mouvements de caisse.</div>'}
+    <div class="card">
+      <div class="bar">
+        <h3 style="margin:0;flex:1">Rapprochement par compte (${rows.length})</h3>
+        <select data-rfilter="reconFilter" style="max-width:230px">
+          <option value="TOUS" ${fStat === 'TOUS' ? 'selected' : ''}>Tous les états</option>
+          ${Object.entries(RECON_LABELS).map(([k, l]) => `<option value="${k}" ${fStat === k ? 'selected' : ''}>${esc(l)}</option>`).join('')}
+        </select>
+        <button type="button" class="btn alt sm" data-a="reconcsv">Exporter rapprochement CSV</button>
+      </div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Compte</th><th>Client</th><th>État</th><th class="num">Dépôts</th><th class="num">Retraits</th><th class="num">Frais/Ajust.</th><th class="num">Attendu</th><th class="num">Enregistré</th><th class="num">Écart</th><th class="num">Ops</th><th>Validation</th></tr></thead>
+        <tbody>
+          ${rows.map(r => `<tr>
+            <td><a href="#/compte/${esc(r.compte_id)}"><b>${esc(r.numero_compte_interne)}</b></a>${r.pending_depots || r.pending_retraits ? `<small>En attente hors ligne : +${money(r.pending_depots)} / -${money(r.pending_retraits)}</small>` : ''}</td>
+            <td>${esc(r.client_nom)}</td>
+            <td><span class="badge ${badgeCls(r.statut_rapprochement)}">${esc(RECON_LABELS[r.statut_rapprochement] || r.statut_rapprochement)}</span></td>
+            <td class="num">${money(r.total_depots)}</td>
+            <td class="num">${money(r.total_retraits)}</td>
+            <td class="num">${money(r2(r.total_frais + r.total_ajustements))}</td>
+            <td class="num"><b>${money(r.solde_attendu_mouvements)}</b></td>
+            <td class="num">${money(r.solde_enregistre)}</td>
+            <td class="num ${r.ecart === 0 ? 'green' : 'red'}"><b>${money(r.ecart)}</b></td>
+            <td class="num">${r.ops_examinees}</td>
+            <td>${r.statut_rapprochement === RECON_STATUS.ECART_DETECTE ? `<button type="button" class="btn sm" data-a="reconadjust" data-id="${esc(r.compte_id)}" data-expected="${r.solde_attendu_mouvements}" data-num="${esc(r.numero_compte_interne)}">Corriger après validation</button>` : '—'}</td>
+          </tr>`).join('') || '<tr><td colspan="11">Aucun compte dans cette catégorie</td></tr>'}
+        </tbody>
+      </table></div>
+    </div>`;
   } else {
     const users = db.users || [];
     body = `<div class="card">
@@ -220,11 +278,11 @@ export function renderReportsView(db) {
   }
 
   return `${filterBar}${body}
-  <div class="acts">
+  ${tab !== 'reconciliation' ? `<div class="acts">
     <button type="button" class="btn" data-a="rprint">Imprimer / PDF A4</button>
     <button type="button" class="btn alt" data-a="rcsv">Exporter CSV (Excel)</button>
     <button type="button" class="btn alt" data-a="rxls">Exporter Excel (.xls)</button>
-  </div>`;
+  </div>` : ''}`;
 }
 
 export async function submitCashClosing(db, formData) {
@@ -281,4 +339,14 @@ export function exportCurrentReport(fmt, db) {
       </tbody></table>`;
     openDocPreview('Rapport financier périodique', html, { db, docType: 'RAPPORT' });
   }
+}
+
+export function exportReconciliationCsv(db, syncState = null) {
+  const audit = auditFinancialAnomalies(db, syncState?.outbox || []);
+  const headers = ['Compte', 'Client', 'Statut compte', 'État rapprochement', 'Dépôts', 'Retraits', 'Frais/Ajustements', 'Solde attendu', 'Solde enregistré', 'Écart', 'Opérations'];
+  const rows = audit.reconciliation.comptes.map(r => [
+    r.numero_compte_interne, r.client_nom, r.statut_compte, RECON_LABELS[r.statut_rapprochement] || r.statut_rapprochement,
+    r.total_depots, r.total_retraits, r2(r.total_frais + r.total_ajustements), r.solde_attendu_mouvements, r.solde_enregistre, r.ecart, r.ops_examinees,
+  ]);
+  exportCsv(`ayifin-rapprochement-${today()}.csv`, [headers, ...rows]);
 }

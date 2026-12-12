@@ -1,5 +1,5 @@
 import { hasPermission } from './finance.js';
-import { empty, esc, fd, ico, money, statutBadge, today } from './utils.js';
+import { empty, esc, fd, ico, money, statutBadge, today, uuid } from './utils.js';
 
 export function renderAccountsView(db, role) {
   const list = [...db.comptes].sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
@@ -107,6 +107,7 @@ export function renderOperationsView(db, syncState) {
   return `<div class="card form">
     <h3 style="margin-top:0">Nouvelle opération de caisse</h3>
     <form id="fop" class="form">
+      <input type="hidden" name="op_uuid" value="${esc(uuid())}">
       <label>Compte épargne<select name="compte_id" required>${compteOpts}</select></label>
       <div id="op_preview" class="alert" style="display:none"></div>
       <div class="seg">

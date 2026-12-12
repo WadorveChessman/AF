@@ -10,7 +10,8 @@ import {
 import { buildAccountDocument, buildClientDocument, buildLoanDocument, buildReceiptDocument, openDocPreview } from './documents.js';
 import { buildAmortization, computeImputation, hasPermission, r2, ROLE_LBL, ROLES, simul, SYM, T3 } from './finance.js';
 import { idbClearNamespace, idbGetLatestSnapshot, idbLoadSnapshot, idbSaveSnapshot, makeNamespace } from './offline-db.js';
-import { applyPreset, exportCurrentReport, renderReportsView, REPORT_STATE, submitCashClosing } from './reports.js';
+import { applyPreset, exportCurrentReport, exportReconciliationCsv, renderReportsView, REPORT_STATE, submitCashClosing } from './reports.js';
+import { computeEffectiveAvailableBalance, OFFICIAL_24H_INCIDENT_NOTICE } from './reconciliation.js';
 import {
   initSupabase, sb, sbApplyPlan, sbContratsAlertes, sbContratHistorique, sbCreateAuthUser,
   sbDeleteEntreprise, sbGetSession, sbLoadAll, sbLoadProfile, sbLoadSuper, sbOnAuth,
@@ -26,8 +27,8 @@ import {
   logoHtml, modal, promptDialog, setCurrency, statutBadge, theme, today, toast, money, uuid,
 } from './utils.js';
 import {
-  addOnboardingDoc, addTicketMessage, createOnboarding, createTicket,
-  loadActiveNotices, loadSaProData, markOnboardingConverted, runHealthDiagnostic,
+  addOnboardingDoc, addTicketMessage, applyValidatedAdjustment, createOnboarding, createTicket,
+  loadActiveNotices, loadSaProData, markOnboardingConverted, publish24hIncidentNotice, runHealthDiagnostic,
   saveAnnouncement, saveBillingRecord, saveFeatureFlag, saveIncident,
   saveMaintenanceEvent, saveSecurityAlert, toggleAnnouncement, toggleFeatureFlag,
   updateBillingStatus, updateIncidentStatus, updateMaintenanceStatus,
@@ -97,6 +98,11 @@ let saProState = {
   auditEnd: '',
   auditPage: 1,
   flagQ: '',
+  reconEnt: '',
+  reconStatut: 'TOUS',
+  integrityStatus: { fix_deployed: false, missing_migration: true },
+  globalReconciliation: null,
+  globalAnomalies: null,
 };
 const EMPTY_AUTH_SEC = () => ({
   schemaReady: false,
@@ -559,7 +565,8 @@ const SUB = {
   },
 
   async fcompte(_f, d) {
-    const args = { p_client: d.client_id, p_type: +d.type_compte_id, p_depot: +d.depot_init || 0, p_date: d.date || today() };
+    const opUuid = d.op_uuid || uuid();
+    const args = { p_client: d.client_id, p_type: +d.type_compte_id, p_depot: r2(+d.depot_init || 0), p_date: d.date || today() };
     if (!syncState.online) {
       await enqueueOfflineOp(syncState, {
         entId: db.entreprise.id,
@@ -573,7 +580,16 @@ const SUB = {
       render();
       return;
     }
-    const newId = await sbRpc('rpc_ouvrir_compte', args);
+    let newId;
+    try {
+      newId = await sbRpc('rpc_ouvrir_compte', { ...args, p_op_uuid: opUuid });
+    } catch (rpcErr) {
+      if (/PGRST202|p_op_uuid/i.test(String(rpcErr?.code || '') + ' ' + String(rpcErr?.message || ''))) {
+        newId = await sbRpc('rpc_ouvrir_compte', args);
+      } else {
+        throw rpcErr;
+      }
+    }
     // Champs épargne programmée optionnels (si migration 002 appliquée)
     if (newId && d.categorie && d.categorie !== 'ORDINAIRE') {
       await sb.from('comptes').update({
@@ -589,13 +605,25 @@ const SUB = {
     render();
   },
 
-  async fop(_f, d) {
+  async fop(f, d) {
     const isRet = d.type_op === 'RETRAIT';
-    const args = { p_compte: d.compte_id, p_montant: +d.montant, p_date: d.date || today(), p_desc: d.description || null };
+    const opUuid = d.op_uuid || uuid();
+    if (f?.elements?.op_uuid && !f.elements.op_uuid.value) {
+      f.elements.op_uuid.value = opUuid;
+    }
+    const montant = r2(+d.montant);
+    if (!(montant > 0)) throw new Error('Le montant doit être supérieur à 0.');
+    const args = { p_compte: d.compte_id, p_montant: montant, p_date: d.date || today(), p_desc: d.description || null };
     const cp = db.comptes.find(x => x.id === d.compte_id);
-    const cl = cp ? db.clients.find(x => x.id === cp.client_id) : null;
+    if (!cp) throw new Error('Compte introuvable.');
+    if (cp.statut !== 'ACTIF') throw new Error('Ce compte n\'est pas actif.');
+    const cl = db.clients.find(x => x.id === cp.client_id);
 
     if (!syncState.online) {
+      const avail = computeEffectiveAvailableBalance(cp, syncState.outbox);
+      if (isRet && montant > avail) {
+        throw new Error(`Solde disponible insuffisant (${money(avail)} disponible compte tenu des opérations hors ligne en attente).`);
+      }
       const op = await enqueueOfflineOp(syncState, {
         entId: db.entreprise.id,
         userId: db.user.id,
@@ -621,7 +649,19 @@ const SUB = {
       return op;
     }
 
-    await sbRpc(isRet ? 'rpc_retrait' : 'rpc_depot', args);
+    if (isRet && montant > r2(cp.solde)) {
+      throw new Error(`Solde insuffisant (${money(cp.solde)} disponible).`);
+    }
+
+    try {
+      await sbRpc(isRet ? 'rpc_retrait' : 'rpc_depot', { ...args, p_op_uuid: opUuid });
+    } catch (rpcErr) {
+      if (/PGRST202|p_op_uuid|function .* does not exist/i.test(String(rpcErr?.code || '') + ' ' + String(rpcErr?.message || ''))) {
+        throw new Error('Migration SQL AYIFIN_FINANCIAL_INTEGRITY_FIX.sql requise dans Supabase avant d\'exécuter des dépôts ou retraits sécurisés.');
+      }
+      throw rpcErr;
+    }
+    if (f?.elements?.op_uuid) f.elements.op_uuid.value = uuid();
     toast('Opération enregistrée et confirmée.');
     closeM();
     await refresh();
@@ -629,11 +669,12 @@ const SUB = {
   },
 
   async fpret(_f, d) {
+    const opUuid = d.op_uuid || uuid();
     const args = {
       p_client: d.client_id,
       p_compte: d.compte_id,
       p_type: +d.type_pret_id,
-      p_montant: +d.montant,
+      p_montant: r2(+d.montant),
       p_duree: +d.duree_mois,
       p_date: d.date_debut || today(),
     };
@@ -650,7 +691,16 @@ const SUB = {
       render();
       return;
     }
-    const pretId = await sbRpc('rpc_creer_pret', args);
+    let pretId;
+    try {
+      pretId = await sbRpc('rpc_creer_pret', { ...args, p_op_uuid: opUuid });
+    } catch (rpcErr) {
+      if (/PGRST202|p_op_uuid/i.test(String(rpcErr?.code || '') + ' ' + String(rpcErr?.message || ''))) {
+        pretId = await sbRpc('rpc_creer_pret', args);
+      } else {
+        throw rpcErr;
+      }
+    }
     if (pretId && (d.revenus_mensuels || d.charges_mensuelles || d.motif_credit || d.commentaire_agent)) {
       await sb.from('prets').update({
         revenus_mensuels: +d.revenus_mensuels || null,
@@ -665,8 +715,12 @@ const SUB = {
     render();
   },
 
-  async fpaypret(_f, d) {
-    const args = { p_pret: d.pret_id, p_montant: +d.montant, p_date: d.date || today(), p_desc: d.description || null };
+  async fpaypret(f, d) {
+    const opUuid = d.op_uuid || uuid();
+    if (f?.elements?.op_uuid && !f.elements.op_uuid.value) f.elements.op_uuid.value = opUuid;
+    const montant = r2(+d.montant);
+    if (!(montant > 0)) throw new Error('Le montant doit être supérieur à 0.');
+    const args = { p_pret: d.pret_id, p_montant: montant, p_date: d.date || today(), p_desc: d.description || null };
     if (!syncState.online) {
       await enqueueOfflineOp(syncState, {
         entId: db.entreprise.id,
@@ -680,7 +734,15 @@ const SUB = {
       render();
       return;
     }
-    await sbRpc('rpc_payer_pret', args);
+    try {
+      await sbRpc('rpc_payer_pret', { ...args, p_op_uuid: opUuid });
+    } catch (rpcErr) {
+      if (/PGRST202|p_op_uuid/i.test(String(rpcErr?.code || '') + ' ' + String(rpcErr?.message || ''))) {
+        await sbRpc('rpc_payer_pret', args);
+      } else {
+        throw rpcErr;
+      }
+    }
     toast('Paiement enregistré.');
     closeM();
     await refresh();
@@ -1128,6 +1190,7 @@ const ACT = {
 
   ccompte(clientId) {
     modal(`<h2>Ouvrir un compte d'épargne</h2><form id="fcompte" class="form">
+      <input type="hidden" name="op_uuid" value="${esc(uuid())}">
       <label>Client<select name="client_id" required>${clientOpts(clientId)}</select></label>
       <label>Type de compte<select name="type_compte_id" required>${typeCompteOpts()}</select></label>
       <div class="form-grid">
@@ -1150,6 +1213,7 @@ const ACT = {
 
   cdepot(compteId) {
     modal(`<h2>Dépôt sur compte</h2><form id="fop" class="form">
+      <input type="hidden" name="op_uuid" value="${esc(uuid())}">
       <input type="hidden" name="type_op" value="DEPOT"><input type="hidden" name="compte_id" value="${esc(compteId)}">
       <div id="op_preview" class="alert" style="display:none"></div>
       <label>Montant<input name="montant" type="number" step="0.01" min="0.01" required></label>
@@ -1161,6 +1225,7 @@ const ACT = {
 
   cretrait(compteId) {
     modal(`<h2>Retrait sur compte</h2><form id="fop" class="form">
+      <input type="hidden" name="op_uuid" value="${esc(uuid())}">
       <input type="hidden" name="type_op" value="RETRAIT"><input type="hidden" name="compte_id" value="${esc(compteId)}">
       <div id="op_preview" class="alert" style="display:none"></div>
       <label>Montant<input name="montant" type="number" step="0.01" min="0.01" required></label>
@@ -1175,7 +1240,15 @@ const ACT = {
     const cp = db.comptes.find(x => x.id === id);
     if (!cp) return;
     if (!(await confirmDialog('Clôturer le compte', `Clôturer ${cp.numero_compte_interne} ? Le solde de ${money(cp.solde)} sera remis au client.`, 'Clôturer', true))) return;
-    await sbRpc('rpc_cloturer_compte', { p_compte: id });
+    const opUuid = uuid();
+    try {
+      await sbRpc('rpc_cloturer_compte', { p_compte: id, p_op_uuid: opUuid });
+    } catch (rpcErr) {
+      if (/PGRST202|p_op_uuid|function .* does not exist/i.test(String(rpcErr?.code || '') + ' ' + String(rpcErr?.message || ''))) {
+        throw new Error('Migration SQL AYIFIN_FINANCIAL_INTEGRITY_FIX.sql requise dans Supabase avant de clôturer un compte.');
+      }
+      throw rpcErr;
+    }
     toast('Compte clôturé.');
     await loadAll();
     render();
@@ -1195,6 +1268,7 @@ const ACT = {
 
   cpret() {
     modal(`<h2>Nouvelle demande de crédit</h2><form id="fpret" class="form">
+      <input type="hidden" name="op_uuid" value="${esc(uuid())}">
       <div class="form-grid">
         <label>Client *<select name="client_id" required>${clientOpts()}</select></label>
         <label>Compte épargne associé *<select name="compte_id" required>${compteOptsFor('__none__')}</select></label>
@@ -1245,7 +1319,16 @@ const ACT = {
     if (!p || p.statut !== 'DEMANDE') throw new Error('Ce prêt n\'est plus en attente.');
     const net = r2(+p.montant - (+p.frais_dossier || 0));
     if (!(await confirmDialog('Approuver et décaisser', `Approuver ${p.numero_pret} et décaisser ${money(net)} (frais de dossier ${money(p.frais_dossier)} retenus) ?`, 'Approuver & décaisser'))) return;
-    await sbRpc('rpc_approuver_pret', { p_pret: id });
+    const opUuid = uuid();
+    try {
+      await sbRpc('rpc_approuver_pret', { p_pret: id, p_op_uuid: opUuid });
+    } catch (rpcErr) {
+      if (/PGRST202|p_op_uuid/i.test(String(rpcErr?.code || '') + ' ' + String(rpcErr?.message || ''))) {
+        await sbRpc('rpc_approuver_pret', { p_pret: id });
+      } else {
+        throw rpcErr;
+      }
+    }
     toast('Prêt approuvé et décaissé.');
     await loadAll();
     render();
@@ -1267,6 +1350,7 @@ const ACT = {
     const p = db.prets.find(x => x.id === id);
     if (!p) return;
     modal(`<h2>Paiement ${esc(p.numero_pret)}</h2><form id="fpaypret" class="form">
+      <input type="hidden" name="op_uuid" value="${esc(uuid())}">
       <input type="hidden" name="pret_id" value="${esc(id)}">
       <div class="alert">Reste à payer : <b>${money(p.solde_restant)}</b> · Mensualité : ${money(p.mensualite)}</div>
       <label>Montant<input name="montant" type="number" step="0.01" min="0.01" max="${p.solde_restant}" value="${Math.min(p.mensualite, p.solde_restant)}" required></label>
@@ -1373,10 +1457,29 @@ const ACT = {
       <div class="acts"><a class="btn" href="${esc(url)}" target="_blank" rel="noopener noreferrer">Télécharger / Ouvrir le document</a>${cancelBtn}</div>`);
   },
 
-  // Rapports exports
+  // Rapports & rapprochement exports
   rprint: () => exportCurrentReport('print', db),
   rcsv: () => exportCurrentReport('csv', db),
   rxls: () => exportCurrentReport('xls', db),
+  reconcsv: () => exportReconciliationCsv(db, syncState),
+  async reconadjust(id, ds) {
+    if (!isAdmin() && !isSA()) throw new Error('Action réservée à l\'administrateur ou au SuperAdmin.');
+    if (!syncState.online) throw new Error('Connexion serveur requise pour valider un ajustement de rapprochement.');
+    const expected = ds.expected !== undefined ? r2(+ds.expected) : null;
+    const motif = await promptDialog(
+      'Validation manuelle de rapprochement',
+      `Compte ${ds.num || id} — Solde attendu d'après le grand livre : ${money(expected)}. Saisissez le motif comptable de régularisation (5 car. min.) :`,
+      'Régularisation post-audit rapprochement comptable',
+      true
+    );
+    if (!motif) return;
+    if (motif.trim().length < 5) throw new Error('Motif trop court (5 caractères minimum).');
+    if (!(await confirmDialog('Confirmer l\'alignement du solde', `Aligner le solde enregistré du compte ${ds.num || ''} sur ${money(expected)} ? Cette opération est tracée dans audit_log.`, 'Confirmer la régularisation', true))) return;
+    const res = await applyValidatedAdjustment({ compteId: id, motif: motif.trim(), expectedSolde: expected, opUuid: uuid() });
+    toast(res?.adjusted ? `Compte régularisé : ${money(res.old_solde)} → ${money(res.new_solde)}.` : (res?.message || 'Aucune modification requise.'));
+    if (isSA()) await loadSA(); else await loadAll();
+    render();
+  },
 
   // Notifications
   async nread(id) {
@@ -1895,6 +1998,35 @@ const ACT = {
     await loadSA();
     render();
   },
+  sapro_reconcsv() {
+    if (!isSA()) return;
+    const rows = (saProState.globalReconciliation?.comptes || []).map(r => [
+      r.entreprise_nom || '', r.numero_compte_interne || '', r.client_nom || '', r.statut_compte || '',
+      r.statut_rapprochement || '', r.total_depots, r.total_retraits, r.solde_attendu_mouvements,
+      r.solde_enregistre, r.ecart, r.ops_examinees,
+    ]);
+    exportCsv(`ayifin-rapprochement-global-${today()}.csv`, [
+      ['Institution', 'Compte', 'Client', 'Statut compte', 'État', 'Dépôts', 'Retraits', 'Solde attendu', 'Solde enregistré', 'Écart', 'Opérations'],
+      ...rows,
+    ]);
+  },
+  async sapro_publish24h() {
+    if (!isSA()) return;
+    if (!saProState.integrityStatus?.fix_deployed) {
+      throw new Error('Publication bloquée : exécutez d\'abord AYIFIN_FINANCIAL_INTEGRITY_FIX.sql dans Supabase puis actualisez.');
+    }
+    const ok = await confirmDialog(
+      'Publier l\'avis officiel 24 heures',
+      'Confirmer la diffusion de l\'avis important « CORRECTION D\'UN INCIDENT FINANCIER » aux espaces ADMIN et AGENT de toutes les institutions pendant 24 heures ?',
+      'Publier pendant 24h',
+      false
+    );
+    if (!ok) return;
+    const res = await publish24hIncidentNotice(OFFICIAL_24H_INCIDENT_NOTICE);
+    toast(`Avis officiel publié pour 24h (expire le ${fdt(res?.expires_at)}).`);
+    await loadSA();
+    render();
+  },
 
   // Centre de Sécurité Supabase Auth Actions (SUPERADMIN exclusivement)
   authsec_tab(id) {
@@ -2051,7 +2183,7 @@ const VIEWS = {
   prets: () => renderLoansView(db, role(), F),
   pret: arg => renderLoanDetailView(arg, db, role()),
   echeances: () => renderEcheancesView(db),
-  rapports: () => renderReportsView(db),
+  rapports: () => renderReportsView(db, syncState, role()),
   notifications: () => renderNotificationsView(db, syncState),
   utilisateurs: () => renderUsersView(db, SA, role(), F),
   journal: () => renderJournalView(db, SA, role()),
@@ -2109,7 +2241,7 @@ function render() {
   const offlineWarn = !syncState.online
     ? `<div class="offline-banner"><span>MODE HORS LIGNE — Données consultées depuis IndexedDB. Les opérations saisies seront mises en attente de confirmation serveur.</span><a href="#/settings">Gérer la file (${pendingCount})</a></div>`
     : '';
-  const noticesHtml = (!isSA() && activeNotices) ? renderTenantNoticesBanner(activeNotices) : '';
+  const noticesHtml = (!isSA() && activeNotices) ? renderTenantNoticesBanner(activeNotices, role()) : '';
 
   const content = VIEWS[key](arg, arg2);
   app.innerHTML = `
@@ -2161,11 +2293,19 @@ document.addEventListener('click', e => {
   if (!b) return;
   const fn = ACT[b.dataset.a];
   if (typeof fn !== 'function') return;
+  if (b.dataset.busy === '1') return;
+  b.dataset.busy = '1';
+  const prevDisabled = b.disabled;
+  if ('disabled' in b) b.disabled = true;
   Promise.resolve()
     .then(() => fn(b.dataset.id, b.dataset))
     .catch(err => {
       console.error('action [' + b.dataset.a + ']:', err);
       toast(errMsg(err), true);
+    })
+    .finally(() => {
+      b.dataset.busy = '0';
+      if ('disabled' in b && b.isConnected) b.disabled = prevDisabled;
     });
 });
 
@@ -2184,7 +2324,12 @@ document.addEventListener('input', e => {
     if (t.name === 'client_id') form.elements.compte_id.innerHTML = compteOptsFor(t.value || '__none__');
     simPret(form);
   }
-  if (form?.id === 'fop') updateOpPreview(form);
+  if (form?.id === 'fop') {
+    if (t.name !== 'op_uuid' && form.elements?.op_uuid) {
+      form.elements.op_uuid.value = uuid();
+    }
+    updateOpPreview(form);
+  }
 
   if (t.dataset?.rfilter) {
     const k = t.dataset.rfilter;

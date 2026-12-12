@@ -5,6 +5,7 @@ import { r2 } from './finance.js';
 export const SA_PRO_MODULES = [
   { key: 'overview', label: 'Vue globale', icon: 'home', desc: 'Tableau de bord exécutif multi-institutions' },
   { key: 'health', label: 'Santé système', icon: 'chart', desc: 'Diagnostics DB, latence et suivi des incidents' },
+  { key: 'integrity', label: 'Intégrité financière', icon: 'shield', desc: 'Rapprochement des soldes et audit d\'anomalies' },
   { key: 'security', label: 'Sécurité', icon: 'shield', desc: 'Alertes sécurité, matrice RLS et contrôle d\'accès' },
   { key: 'billing', label: 'Facturation', icon: 'money', desc: 'Abonnements, échéances contrats et règlements' },
   { key: 'support', label: 'Support', icon: 'bell', desc: 'Tickets techniques et échanges institutions' },

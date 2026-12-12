@@ -54,6 +54,9 @@ export async function loadSaProData() {
       announcements: [],
       announcementTargets: [],
       maintenance: [],
+      integrityStatus: { fix_deployed: false, missing_migration: true },
+      globalReconciliation: null,
+      globalAnomalies: null,
       lastLoadedAt: null,
     };
   }
@@ -75,6 +78,9 @@ export async function loadSaProData() {
     annRes,
     anntgtRes,
     maintRes,
+    integrityRes,
+    reconRes,
+    anomRes,
   ] = await Promise.all([
     callOptionalSaProRpc('sa_pro_dashboard_metrics'),
     callOptionalSaProRpc('sa_pro_security_snapshot'),
@@ -92,6 +98,9 @@ export async function loadSaProData() {
     fetchSaProTable('sa_pro_announcements', 'created_at', false),
     fetchSaProTable('sa_pro_announcement_targets', 'id', true),
     fetchSaProTable('sa_pro_maintenance_events', 'debut_prevu', false),
+    fetchIntegrityStatus().catch(() => ({ fix_deployed: false, missing_migration: true })),
+    fetchGlobalReconciliation(null).catch(() => null),
+    fetchGlobalAnomalies(null).catch(() => null),
   ]);
 
   const anyMissing = [
@@ -118,21 +127,77 @@ export async function loadSaProData() {
     announcements: annRes.rows,
     announcementTargets: anntgtRes.rows,
     maintenance: maintRes.rows,
+    integrityStatus: integrityRes,
+    globalReconciliation: reconRes,
+    globalAnomalies: anomRes,
     lastLoadedAt: new Date().toISOString(),
   };
 }
 
 export async function loadActiveNotices() {
-  if (!sb) return { announcements: [], maintenance: null };
+  if (!sb) return { announcements: [], maintenance: null, server_now: null };
   try {
     const res = await sbRpc('sa_pro_active_notices');
     return {
       announcements: Array.isArray(res?.announcements) ? res.announcements : [],
       maintenance: res?.maintenance || null,
+      server_now: res?.server_now || null,
     };
   } catch {
-    return { announcements: [], maintenance: null };
+    return { announcements: [], maintenance: null, server_now: null };
   }
+}
+
+export async function fetchIntegrityStatus() {
+  if (!sb) return { fix_deployed: false, missing_migration: true };
+  try {
+    const res = await sbRpc('fin_integrity_status');
+    return res || { fix_deployed: false };
+  } catch (err) {
+    if (isMissingSaProError(err) || /fin_integrity_status/i.test(String(err?.message || ''))) {
+      return { fix_deployed: false, missing_migration: true };
+    }
+    throw err;
+  }
+}
+
+export async function fetchGlobalReconciliation(entrepriseId = null) {
+  try {
+    return await sbRpc('fin_reconcile_accounts', { p_entreprise: entrepriseId || null });
+  } catch (err) {
+    if (isMissingSaProError(err) || /fin_reconcile_accounts/i.test(String(err?.message || ''))) {
+      return null;
+    }
+    throw err;
+  }
+}
+
+export async function fetchGlobalAnomalies(entrepriseId = null) {
+  try {
+    return await sbRpc('fin_audit_anomalies', { p_entreprise: entrepriseId || null });
+  } catch (err) {
+    if (isMissingSaProError(err) || /fin_audit_anomalies/i.test(String(err?.message || ''))) {
+      return null;
+    }
+    throw err;
+  }
+}
+
+export async function applyValidatedAdjustment({ compteId, motif, expectedSolde = null, opUuid = null }) {
+  return sbRpc('fin_apply_validated_adjustment', {
+    p_compte: compteId,
+    p_motif: motif,
+    p_expected_solde: expectedSolde,
+    p_op_uuid: opUuid,
+  });
+}
+
+export async function publish24hIncidentNotice({ titre, contenu, targetRoles = ['ADMIN', 'AGENT'] }) {
+  return sbRpc('fin_publish_24h_incident_notice', {
+    p_titre: titre,
+    p_contenu: contenu,
+    p_target_roles: targetRoles,
+  });
 }
 
 function assertSchemaDeployed(err) {

@@ -682,4 +682,459 @@ test('AYIFIN_AUTH_SECURITY_MIGRATION.sql, Edge Functions, and client files conta
   assert.match(adminEdge, /updateUserById/);
 });
 
+// ============================================================================
+// PARTIE 8 — TESTS FINANCIERS OBLIGATOIRES (TESTS 1 À 10 SUR COMPTES ISOLÉS)
+// ============================================================================
+import {
+  auditFinancialAnomalies,
+  computeEffectiveAvailableBalance,
+  OFFICIAL_24H_INCIDENT_NOTICE,
+  RECON_STATUS,
+  reconcileInstitution,
+} from '../js/reconciliation.js';
+import { getCashMovements } from '../js/reports.js';
+
+function createIsolatedFinancialEngine() {
+  const db = {
+    entreprises: [
+      { id: 'ent-a', nom: 'Institution Test A', actif: true },
+      { id: 'ent-b', nom: 'Institution Test B', actif: true },
+    ],
+    users: [
+      { id: 'u-a1', entreprise_id: 'ent-a', role: 'AGENT', actif: true, username: 'agentA1' },
+      { id: 'u-a2', entreprise_id: 'ent-a', role: 'AGENT', actif: true, username: 'agentA2' },
+      { id: 'u-adm-a', entreprise_id: 'ent-a', role: 'ADMIN', actif: true, username: 'adminA' },
+      { id: 'u-b1', entreprise_id: 'ent-b', role: 'AGENT', actif: true, username: 'agentB1' },
+    ],
+    clients: [
+      { id: 'cl-a1', entreprise_id: 'ent-a', nom_complet: 'Client Test A' },
+      { id: 'cl-b1', entreprise_id: 'ent-b', nom_complet: 'Client Test B' },
+    ],
+    types_compte: [
+      { id: 1, entreprise_id: 'ent-a', nom: 'Épargne Test', taux: 2, depot_min: 0, frais_ouv: 0, actif: true },
+      { id: 2, entreprise_id: 'ent-b', nom: 'Épargne Test B', taux: 2, depot_min: 0, frais_ouv: 0, actif: true },
+    ],
+    types_pret: [
+      { id: 1, entreprise_id: 'ent-a', nom: 'Prêt Test', taux_mensuel: 2.0, duree_max: 24, montant_min: 100, montant_max: 500000, frais: 0, actif: true },
+    ],
+    comptes: [],
+    depots: [],
+    retraits: [],
+    transactions: [],
+    prets: [],
+    echeances: [],
+    paiements_pret: [],
+    idempotency_operations: [],
+  };
+
+  let seq = 1;
+  const locks = new Map();
+  async function withEnterpriseLock(entId, fn) {
+    const prev = locks.get(entId) || Promise.resolve();
+    let release;
+    const next = new Promise(res => { release = res; });
+    locks.set(entId, next);
+    await prev;
+    // Snapshot complet pour garantir la sémantique atomique PostgreSQL (rollback sur erreur)
+    const snap = JSON.stringify(db);
+    try {
+      return await fn();
+    } catch (err) {
+      const restored = JSON.parse(snap);
+      for (const k of Object.keys(db)) db[k] = restored[k];
+      throw err;
+    } finally {
+      release();
+    }
+  }
+
+  function needUser(userId, allowedRoles) {
+    const u = db.users.find(x => x.id === userId && x.actif);
+    if (!u) throw new Error('Compte utilisateur désactivé ou inexistant');
+    if (!allowedRoles.includes(u.role)) throw new Error('Action non autorisée');
+    return u;
+  }
+
+  function caisse(entId) {
+    return computeCaisse(
+      db.depots.filter(d => d.entreprise_id === entId),
+      db.retraits.filter(r => r.entreprise_id === entId),
+      db.prets.filter(p => p.entreprise_id === entId),
+      db.paiements_pret.filter(p => p.entreprise_id === entId)
+    );
+  }
+
+  return {
+    db,
+    caisse,
+    openAccount({ userId, clientId, typeId, depot = 0, date = '2026-12-11', opUuid = null }) {
+      const u = needUser(userId, ['ADMIN', 'AGENT', 'CAISSIER']);
+      return withEnterpriseLock(u.entreprise_id, async () => {
+        if (opUuid) {
+          const prev = db.idempotency_operations.find(x => x.entreprise_id === u.entreprise_id && x.client_op_uuid === opUuid);
+          if (prev) return prev.server_ref;
+        }
+        const tc = db.types_compte.find(t => t.id === typeId && t.entreprise_id === u.entreprise_id && t.actif);
+        if (!tc) throw new Error('Type de compte invalide');
+        const dep = r2(depot);
+        const id = `cp-${seq++}`;
+        const solde = r2(dep - tc.frais_ouv);
+        db.comptes.push({
+          id, entreprise_id: u.entreprise_id, client_id: clientId, type_compte_id: typeId,
+          numero_compte_interne: `AYF-TEST-${String(seq).padStart(4, '0')}`,
+          solde, date_ouverture: date, statut: 'ACTIF',
+        });
+        if (dep > 0) {
+          db.depots.push({ id: `dep-${seq++}`, entreprise_id: u.entreprise_id, compte_id: id, montant: dep, date_operation: date, description: 'Dépôt initial', created_by: userId });
+          db.transactions.push({ id: `tx-${seq++}`, entreprise_id: u.entreprise_id, compte_id: id, type_transaction: 'DEPOT', montant: dep, date_transaction: `${date}T12:00:00Z`, created_at: `${date}T12:00:00Z`, description: 'Dépôt initial', created_by: userId });
+        }
+        if (opUuid) db.idempotency_operations.push({ entreprise_id: u.entreprise_id, user_id: userId, client_op_uuid: opUuid, op_type: 'COMPTE_OPEN', server_ref: id });
+        return id;
+      });
+    },
+    depot({ userId, compteId, montant, date = '2026-12-11', desc = '', opUuid = null }) {
+      const u = needUser(userId, ['ADMIN', 'AGENT', 'CAISSIER']);
+      return withEnterpriseLock(u.entreprise_id, async () => {
+        if (opUuid && db.idempotency_operations.some(x => x.entreprise_id === u.entreprise_id && x.client_op_uuid === opUuid)) {
+          return { idempotent: true };
+        }
+        const m = r2(montant);
+        if (!(m > 0)) throw new Error('Montant invalide');
+        const c = db.comptes.find(x => x.id === compteId && x.entreprise_id === u.entreprise_id);
+        if (!c) throw new Error('Compte introuvable');
+        if (c.statut !== 'ACTIF') throw new Error('Ce compte n\'est pas actif');
+        c.solde = r2(c.solde + m);
+        const did = `dep-${seq++}`;
+        db.depots.push({ id: did, entreprise_id: u.entreprise_id, compte_id: c.id, montant: m, date_operation: date, description: desc, created_by: userId });
+        db.transactions.push({ id: `tx-${seq++}`, entreprise_id: u.entreprise_id, compte_id: c.id, type_transaction: 'DEPOT', montant: m, date_transaction: `${date}T12:00:00Z`, created_at: `${date}T12:00:00Z`, description: desc, created_by: userId });
+        if (opUuid) db.idempotency_operations.push({ entreprise_id: u.entreprise_id, user_id: userId, client_op_uuid: opUuid, op_type: 'DEPOT', server_ref: did });
+        return { solde: c.solde };
+      });
+    },
+    retrait({ userId, compteId, montant, date = '2026-12-11', desc = '', opUuid = null, simulateNetworkFailure = false }) {
+      const u = needUser(userId, ['ADMIN', 'AGENT', 'CAISSIER']);
+      return withEnterpriseLock(u.entreprise_id, async () => {
+        if (opUuid && db.idempotency_operations.some(x => x.entreprise_id === u.entreprise_id && x.client_op_uuid === opUuid)) {
+          return { idempotent: true };
+        }
+        const m = r2(montant);
+        if (!(m > 0)) throw new Error('Montant invalide');
+        const c = db.comptes.find(x => x.id === compteId && x.entreprise_id === u.entreprise_id);
+        if (!c) throw new Error('Compte introuvable');
+        if (c.statut !== 'ACTIF') throw new Error('Ce compte n\'est pas actif');
+        if (m > c.solde || r2(c.solde - m) < 0) throw new Error(`Solde insuffisant (${c.solde} G disponible)`);
+        if (m > caisse(u.entreprise_id)) throw new Error('Caisse insuffisante pour ce retrait');
+
+        // Simuler un délai I/O asynchrone pour tester la sérialisation de concurrence (Test 5)
+        await new Promise(r => setTimeout(r, 5));
+
+        const rid = `ret-${seq++}`;
+        db.retraits.push({ id: rid, entreprise_id: u.entreprise_id, compte_id: c.id, montant: m, date_operation: date, description: desc, created_by: userId });
+        db.transactions.push({ id: `tx-${seq++}`, entreprise_id: u.entreprise_id, compte_id: c.id, type_transaction: 'RETRAIT', montant: -m, date_transaction: `${date}T12:00:00Z`, created_at: `${date}T12:00:00Z`, description: desc, created_by: userId });
+        c.solde = r2(c.solde - m);
+
+        if (simulateNetworkFailure) {
+          throw new Error('ECONNRESET: Interruption réseau pendant la validation SQL');
+        }
+        if (opUuid) db.idempotency_operations.push({ entreprise_id: u.entreprise_id, user_id: userId, client_op_uuid: opUuid, op_type: 'RETRAIT', server_ref: rid });
+        return { solde: c.solde };
+      });
+    },
+    createAndApproveLoan({ adminId, clientId, compteId, montant, duree = 4, date = '2026-12-01' }) {
+      const u = needUser(adminId, ['ADMIN']);
+      return withEnterpriseLock(u.entreprise_id, async () => {
+        const tp = db.types_pret[0];
+        const s = simul(montant, tp.taux_mensuel, duree);
+        const pid = `pr-${seq++}`;
+        const echs = buildAmortization(montant, tp.taux_mensuel, duree, date).map(e => ({ ...e, pret_id: pid, entreprise_id: u.entreprise_id, statut: 'EN_ATTENTE' }));
+        db.prets.push({
+          id: pid, entreprise_id: u.entreprise_id, client_id: clientId, compte_id: compteId,
+          numero_pret: `PR-TEST-${seq}`, montant: r2(montant), taux_interet_mensuel: tp.taux_mensuel,
+          duree_mois: duree, montant_interet: s.int, montant_total: s.tot, mensualite: s.mens,
+          frais_dossier: tp.frais, solde_restant: s.tot, statut: 'EN_COURS', date_debut: date, date_decaissement: date,
+          created_by: adminId, approved_by: adminId,
+        });
+        db.echeances.push(...echs);
+        return pid;
+      });
+    },
+    payLoan({ userId, pretId, montant, date = '2026-12-11', todayRef = '2026-12-11', opUuid = null }) {
+      const u = needUser(userId, ['ADMIN', 'AGENT', 'CAISSIER']);
+      return withEnterpriseLock(u.entreprise_id, async () => {
+        if (opUuid && db.idempotency_operations.some(x => x.entreprise_id === u.entreprise_id && x.client_op_uuid === opUuid)) {
+          return { idempotent: true };
+        }
+        const p = db.prets.find(x => x.id === pretId && x.entreprise_id === u.entreprise_id);
+        if (!p) throw new Error('Prêt introuvable');
+        const prevPays = db.paiements_pret.filter(x => x.pret_id === p.id);
+        const imp = computeImputation(montant, p, prevPays);
+        const payId = `pay-${seq++}`;
+        db.paiements_pret.push({
+          id: payId, entreprise_id: u.entreprise_id, pret_id: p.id, date_paiement: date,
+          montant: r2(montant), capital_rembourse: imp.capital_rembourse, interet_paye: imp.interet_paye, created_by: userId,
+        });
+        p.solde_restant = imp.nouveau_solde;
+        const tp = r2(p.montant_total - p.solde_restant);
+        let cum = 0;
+        for (const e of db.echeances.filter(x => x.pret_id === p.id).sort((a, b) => a.numero_echeance - b.numero_echeance)) {
+          cum = r2(cum + e.montant_echeance);
+          if (e.statut !== 'PAYE' && cum <= tp + 0.004) { e.statut = 'PAYE'; e.date_paiement = date; }
+        }
+        const hasLate = db.echeances.some(x => x.pret_id === p.id && x.statut !== 'PAYE' && x.date_echeance < todayRef);
+        p.statut = p.solde_restant <= 0 ? 'REMBOURSE' : (hasLate ? 'RETARD' : 'EN_COURS');
+        if (opUuid) db.idempotency_operations.push({ entreprise_id: u.entreprise_id, user_id: userId, client_op_uuid: opUuid, op_type: 'PRET_PAIEMENT', server_ref: payId });
+        return { ...imp, statut: p.statut };
+      });
+    },
+  };
+}
+
+test('TEST 1, 2, 3 — Simple deposit/withdrawal, full balance withdrawal, and overdraft refusal', async () => {
+  const eng = createIsolatedFinancialEngine();
+  // TEST 1: Initial 0 -> +50 000 -> 50 000 -> -30 000 -> 20 000
+  const cp1 = await eng.openAccount({ userId: 'u-a1', clientId: 'cl-a1', typeId: 1, depot: 0 });
+  assert.equal(eng.db.comptes.find(c => c.id === cp1).solde, 0);
+  await eng.depot({ userId: 'u-a1', compteId: cp1, montant: 50000 });
+  assert.equal(eng.db.comptes.find(c => c.id === cp1).solde, 50000);
+  await eng.retrait({ userId: 'u-a1', compteId: cp1, montant: 30000 });
+  assert.equal(eng.db.comptes.find(c => c.id === cp1).solde, 20000);
+
+  // TEST 3: Balance 20 000 -> withdraw 25 000 -> refused, balance unchanged
+  await assert.rejects(() => eng.retrait({ userId: 'u-a1', compteId: cp1, montant: 25000 }), /Solde insuffisant/);
+  assert.equal(eng.db.comptes.find(c => c.id === cp1).solde, 20000);
+
+  // TEST 2: Balance 50 000 -> withdraw 50 000 -> 0
+  const cp2 = await eng.openAccount({ userId: 'u-a1', clientId: 'cl-a1', typeId: 1, depot: 50000 });
+  await eng.retrait({ userId: 'u-a1', compteId: cp2, montant: 50000 });
+  assert.equal(eng.db.comptes.find(c => c.id === cp2).solde, 0);
+});
+
+test('TEST 4, 5, 6 — Double-click idempotency, concurrent agents serialization, and network interruption rollback', async () => {
+  // TEST 4: Double click (50 000 - 10 000 submitted twice with same op_uuid -> 40 000)
+  const eng4 = createIsolatedFinancialEngine();
+  const cp4 = await eng4.openAccount({ userId: 'u-a1', clientId: 'cl-a1', typeId: 1, depot: 50000 });
+  const sameUuid = '11111111-1111-4111-8111-111111111111';
+  const [r1, r2Res] = await Promise.all([
+    eng4.retrait({ userId: 'u-a1', compteId: cp4, montant: 10000, opUuid: sameUuid }),
+    eng4.retrait({ userId: 'u-a1', compteId: cp4, montant: 10000, opUuid: sameUuid }),
+  ]);
+  assert.equal(eng4.db.comptes.find(c => c.id === cp4).solde, 40000);
+  assert.equal(eng4.db.retraits.length, 1);
+  assert.equal(r1.solde === 40000 || r2Res.idempotent === true, true);
+
+  // TEST 5: Two concurrent agents withdrawing 30 000 each on 50 000 -> 1 succeeds, 1 rejected, final 20 000
+  const eng5 = createIsolatedFinancialEngine();
+  const cp5 = await eng5.openAccount({ userId: 'u-a1', clientId: 'cl-a1', typeId: 1, depot: 50000 });
+  const concurrent = await Promise.allSettled([
+    eng5.retrait({ userId: 'u-a1', compteId: cp5, montant: 30000, opUuid: '22222222-2222-4222-8222-222222222221' }),
+    eng5.retrait({ userId: 'u-a2', compteId: cp5, montant: 30000, opUuid: '22222222-2222-4222-8222-222222222222' }),
+  ]);
+  assert.equal(concurrent.filter(x => x.status === 'fulfilled').length, 1);
+  assert.equal(concurrent.filter(x => x.status === 'rejected').length, 1);
+  assert.equal(eng5.db.comptes.find(c => c.id === cp5).solde, 20000);
+  assert.equal(eng5.db.retraits.length, 1);
+
+  // TEST 6: Network error rollback + retry with same op_uuid -> 0 partial tx, 0 double debit
+  const eng6 = createIsolatedFinancialEngine();
+  const cp6 = await eng6.openAccount({ userId: 'u-a1', clientId: 'cl-a1', typeId: 1, depot: 50000 });
+  const retryUuid = '33333333-3333-4333-8333-333333333333';
+  await assert.rejects(
+    () => eng6.retrait({ userId: 'u-a1', compteId: cp6, montant: 15000, opUuid: retryUuid, simulateNetworkFailure: true }),
+    /Interruption réseau/
+  );
+  // Aucune écriture partielle ni modification du solde après échec réseau
+  assert.equal(eng6.db.comptes.find(c => c.id === cp6).solde, 50000);
+  assert.equal(eng6.db.retraits.length, 0);
+  assert.equal(eng6.db.transactions.filter(t => t.type_transaction === 'RETRAIT').length, 0);
+  // Nouvelle tentative avec le même opUuid -> réussite unique -> solde 35 000
+  await eng6.retrait({ userId: 'u-a1', compteId: cp6, montant: 15000, opUuid: retryUuid });
+  await eng6.retrait({ userId: 'u-a1', compteId: cp6, montant: 15000, opUuid: retryUuid });
+  assert.equal(eng6.db.comptes.find(c => c.id === cp6).solde, 35000);
+  assert.equal(eng6.db.retraits.length, 1);
+});
+
+test('TEST 7 & TEST 8 — Multi-enterprise isolation and 100% report/ledger/cashbox/daily consistency', async () => {
+  const eng = createIsolatedFinancialEngine();
+  const cpB = await eng.openAccount({ userId: 'u-b1', clientId: 'cl-b1', typeId: 2, depot: 40000 });
+
+  // TEST 7: Agent of Enterprise A cannot withdraw from Enterprise B account
+  await assert.rejects(
+    () => eng.retrait({ userId: 'u-a1', compteId: cpB, montant: 5000 }),
+    /Compte introuvable/
+  );
+  assert.equal(eng.db.comptes.find(c => c.id === cpB).solde, 40000);
+
+  // TEST 8: Multiple deposits & withdrawals on Enterprise A -> reports, ledger, caisse, daily totals consistent
+  const cpA = await eng.openAccount({ userId: 'u-a1', clientId: 'cl-a1', typeId: 1, depot: 10000, date: '2026-12-10' });
+  await eng.depot({ userId: 'u-a1', compteId: cpA, montant: 25000, date: '2026-12-11', desc: 'Versement 1' });
+  await eng.retrait({ userId: 'u-a2', compteId: cpA, montant: 12000, date: '2026-12-11', desc: 'Retrait 1' });
+  await eng.depot({ userId: 'u-a1', compteId: cpA, montant: 5000, date: '2026-12-11', desc: 'Versement 2' });
+  await eng.retrait({ userId: 'u-a2', compteId: cpA, montant: 3000, date: '2026-12-11', desc: 'Retrait 2' });
+
+  const dbA = {
+    entreprise: eng.db.entreprises[0],
+    clients: eng.db.clients.filter(x => x.entreprise_id === 'ent-a'),
+    comptes: eng.db.comptes.filter(x => x.entreprise_id === 'ent-a'),
+    depots: eng.db.depots.filter(x => x.entreprise_id === 'ent-a'),
+    retraits: eng.db.retraits.filter(x => x.entreprise_id === 'ent-a'),
+    transactions: eng.db.transactions.filter(x => x.entreprise_id === 'ent-a'),
+    prets: [],
+    echeances: [],
+    paiements_pret: [],
+    users: eng.db.users.filter(x => x.entreprise_id === 'ent-a'),
+  };
+
+  assert.equal(dbA.comptes[0].solde, 25000);
+  const stats = computeGlobalStats(dbA, '2026-12-11');
+  assert.equal(stats.solde_total, 25000);
+  assert.equal(stats.depots_jour, 30000);
+  assert.equal(stats.retraits_jour, 15000);
+  assert.equal(stats.caisse, 25000);
+
+  const cashDay = getCashMovements(dbA, '2026-12-11', '2026-12-11');
+  assert.equal(cashDay.soldeInitial, 10000);
+  assert.equal(cashDay.depSum, 30000);
+  assert.equal(cashDay.retSum, 15000);
+  assert.equal(cashDay.soldeFinal, 25000);
+
+  const audit = auditFinancialAnomalies(dbA);
+  assert.equal(audit.count, 0);
+  assert.equal(audit.reconciliation.conformes, 1);
+  assert.equal(audit.reconciliation.ecarts, 0);
+});
+
+test('TEST 9 — Partial, full, late, and early loan repayments update principal, interest, and status accurately', async () => {
+  const eng = createIsolatedFinancialEngine();
+  const cp = await eng.openAccount({ userId: 'u-a1', clientId: 'cl-a1', typeId: 1, depot: 100000, date: '2026-10-01' });
+  // Prêt 10 000 HTG à 2%/mois sur 4 mois => intérêt = 800, total = 10 800, mensualité = 2 700
+  const pid = await eng.createAndApproveLoan({ adminId: 'u-adm-a', clientId: 'cl-a1', compteId: cp, montant: 10000, duree: 4, date: '2026-10-01' });
+  const pret = () => eng.db.prets.find(x => x.id === pid);
+  assert.equal(pret().solde_restant, 10800);
+
+  // 1) Paiement partiel (500) -> 500 d'intérêt, 0 capital, reste 10 300
+  const p1 = await eng.payLoan({ userId: 'u-a1', pretId: pid, montant: 500, date: '2026-11-01', todayRef: '2026-11-01' });
+  assert.equal(p1.interet_paye, 500);
+  assert.equal(p1.capital_rembourse, 0);
+  assert.equal(pret().solde_restant, 10300);
+
+  // 2) Paiement en retard après échéance 2026-11-01 passée (au 2026-12-05) -> 300 intérêt restant + 1 900 capital -> statut RETARD car échéance du 2026-12-01 non soldée
+  const p2 = await eng.payLoan({ userId: 'u-a1', pretId: pid, montant: 2200, date: '2026-12-05', todayRef: '2026-12-05' });
+  assert.equal(p2.interet_paye, 300);
+  assert.equal(p2.capital_rembourse, 1900);
+  assert.equal(pret().solde_restant, 8100);
+  assert.equal(pret().statut, 'RETARD');
+
+  // 3) Remboursement anticipé complet du solde restant (8 100) -> 0 intérêt restant + 8 100 capital -> statut REMBOURSE
+  const p3 = await eng.payLoan({ userId: 'u-a1', pretId: pid, montant: 8100, date: '2026-12-05', todayRef: '2026-12-05' });
+  assert.equal(p3.interet_paye, 0);
+  assert.equal(p3.capital_rembourse, 8100);
+  assert.equal(pret().solde_restant, 0);
+  assert.equal(pret().statut, 'REMBOURSE');
+
+  // Somme des paiements = capital + intérêt exact
+  const pays = eng.db.paiements_pret.filter(x => x.pret_id === pid);
+  assert.equal(r2(pays.reduce((s, x) => s + x.interet_paye, 0)), 800);
+  assert.equal(r2(pays.reduce((s, x) => s + x.capital_rembourse, 0)), 10000);
+});
+
+test('TEST 10 — AYIFIN_FINANCIAL_INTEGRITY_FIX.sql is strictly non-destructive, fixes trg_comptes_guard, and reconciliation + 24h notices behave accurately', () => {
+  const sqlRaw = fs.readFileSync(path.resolve('AYIFIN_FINANCIAL_INTEGRITY_FIX.sql'), 'utf8');
+  const sqlCode = sqlRaw
+    .split('\n')
+    .filter(line => !line.trim().startsWith('--'))
+    .join('\n')
+    .toLowerCase();
+
+  for (const forbidden of [
+    /\bdrop\s+table\b/,
+    /\bdrop\s+column\b/,
+    /\bdrop\s+schema\b/,
+    /\btruncate\b/,
+    /\bdelete\s+from\b/,
+    /service_role/,
+  ]) {
+    assert.equal(forbidden.test(sqlCode), false, `Instruction SQL destructive interdite détectée : ${forbidden}`);
+  }
+
+  // Vérifier les mécanismes critiques de correction et de sécurité
+  assert.match(sqlCode, /ayifin\.allow_balance_update/);
+  assert.match(sqlCode, /current_user not in \('authenticated', 'anon'\)/);
+  assert.match(sqlCode, /pg_advisory_xact_lock/);
+  assert.match(sqlCode, /idempotency_operations/);
+  assert.match(sqlCode, /fin_reconcile_accounts/);
+  assert.match(sqlCode, /fin_audit_anomalies/);
+  assert.match(sqlCode, /fin_apply_validated_adjustment/);
+  assert.match(sqlCode, /fin_publish_24h_incident_notice/);
+
+  // Vérifier tous les états de rapprochement (CONFORME, ECART_DETECTE, VERIFICATION_NECESSAIRE, DONNEES_INSUFFISANTES)
+  const recon = reconcileInstitution({
+    entreprise: { id: 'e1', nom: 'Test' },
+    clients: [{ id: 'c1', nom_complet: 'Client Un' }],
+    comptes: [
+      { id: 'a1', entreprise_id: 'e1', client_id: 'c1', numero_compte_interne: 'C-01', statut: 'ACTIF', solde: 20000 },
+      { id: 'a2', entreprise_id: 'e1', client_id: 'c1', numero_compte_interne: 'C-02', statut: 'ACTIF', solde: 50000 },
+      { id: 'a3', entreprise_id: 'e1', client_id: 'c1', numero_compte_interne: 'C-03', statut: 'FERME', solde: 500 },
+      { id: 'a4', entreprise_id: 'e1', client_id: 'c1', numero_compte_interne: 'C-04', statut: 'ACTIF', solde: 1200 },
+    ],
+    depots: [
+      { id: 'd1', compte_id: 'a1', montant: 50000 },
+      { id: 'd2', compte_id: 'a2', montant: 50000 },
+      { id: 'd3', compte_id: 'a3', montant: 500 },
+    ],
+    retraits: [
+      { id: 'r1', compte_id: 'a1', montant: 30000 },
+      { id: 'r2', compte_id: 'a2', montant: 30000 }, // bug historique: retrait non déduit du solde a2!
+    ],
+    transactions: [
+      { id: 't1', compte_id: 'a1', type_transaction: 'DEPOT', montant: 50000 },
+      { id: 't2', compte_id: 'a1', type_transaction: 'RETRAIT', montant: -30000 },
+      { id: 't3', compte_id: 'a2', type_transaction: 'DEPOT', montant: 50000 },
+      { id: 't4', compte_id: 'a2', type_transaction: 'RETRAIT', montant: -30000 },
+      { id: 't5', compte_id: 'a3', type_transaction: 'DEPOT', montant: 500 },
+    ],
+  });
+  assert.equal(recon.comptes.find(x => x.compte_id === 'a1').statut_rapprochement, RECON_STATUS.CONFORME);
+  const a2 = recon.comptes.find(x => x.compte_id === 'a2');
+  assert.equal(a2.statut_rapprochement, RECON_STATUS.ECART_DETECTE);
+  assert.equal(a2.ecart, 30000);
+  assert.equal(a2.solde_attendu_mouvements, 20000);
+  assert.equal(recon.comptes.find(x => x.compte_id === 'a3').statut_rapprochement, RECON_STATUS.VERIFICATION_NECESSAIRE);
+  assert.equal(recon.comptes.find(x => x.compte_id === 'a4').statut_rapprochement, RECON_STATUS.DONNEES_INSUFFISANTES);
+
+  // Vérifier le calcul du solde effectif hors ligne avec opérations en attente
+  assert.equal(
+    computeEffectiveAvailableBalance(
+      { id: 'a1', solde: 20000 },
+      [
+        { status: 'PENDING', type: 'RETRAIT', payload: { p_compte: 'a1', p_montant: 15000 } },
+        { status: 'PENDING', type: 'DEPOT', payload: { p_compte: 'a1', p_montant: 2000 } },
+      ]
+    ),
+    7000
+  );
+
+  // Vérifier l'avis officiel 24h (visible pour ADMIN et AGENT, masqué pour CAISSIER ou après expiration serveur)
+  const notices = {
+    server_now: '2026-12-11T12:00:00Z',
+    announcements: [{
+      id: 'ann-24h',
+      titre: OFFICIAL_24H_INCIDENT_NOTICE.titre,
+      contenu: OFFICIAL_24H_INCIDENT_NOTICE.contenu,
+      type_message: 'ALERTE',
+      is_important: true,
+      target_roles: ['ADMIN', 'AGENT'],
+      created_at: '2026-12-11T10:00:00Z',
+      expires_at: '2026-12-12T10:00:00Z',
+    }],
+  };
+  assert.match(renderTenantNoticesBanner(notices, 'ADMIN'), /ANNONCE IMPORTANTE/);
+  assert.match(renderTenantNoticesBanner(notices, 'AGENT'), /CORRECTION D&#39;UN INCIDENT FINANCIER/);
+  assert.equal(renderTenantNoticesBanner(notices, 'CAISSIER'), '');
+  assert.equal(
+    renderTenantNoticesBanner({ ...notices, server_now: '2026-12-12T10:00:01Z' }, 'ADMIN'),
+    ''
+  );
+});
+
+
 

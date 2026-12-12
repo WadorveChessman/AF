@@ -1,0 +1,794 @@
+# MISSION CRITIQUE : AUDIT FINANCIER COMPLET, CORRECTION DU BUG DES RETRAITS ET SÉCURISATION INTÉGRALE DES CALCULS D'AYIFIN
+
+**PROJET : AYIFIN – AYITI FINANS**
+
+**NIVEAU DE PRIORITÉ : CRITIQUE / URGENT**
+
+Tu interviens comme une équipe senior composée de spécialistes en :
+- Architecture des systèmes financiers et microfinance.
+- PostgreSQL et Supabase.
+- Transactions SQL et intégrité des données.
+- JavaScript et applications financières.
+- Audit comptable et rapprochement bancaire.
+- Sécurité des systèmes multi-entreprises.
+- Tests automatisés de logiciels financiers.
+
+Ta mission est de réaliser un audit approfondi de l'application AYIFIN, d'identifier la cause exacte du dysfonctionnement des retraits, de corriger définitivement ce problème et de rechercher toutes les autres anomalies susceptibles de compromettre les finances des institutions utilisant la plateforme.
+
+**ATTENTION : AYIFIN gère de véritables données financières et les soldes des clients de plusieurs institutions. Une erreur de calcul peut provoquer des pertes financières et des conflits entre les entreprises et leurs clients. La priorité absolue est l'exactitude des opérations, la conservation des données et la traçabilité.**
+
+---
+
+# PARTIE 1 — BUG CRITIQUE : LES RETRAITS NE DIMINUENT PAS LE SOLDE CLIENT
+
+## 1.1. Description du problème constaté
+
+Actuellement, un problème grave est constaté dans le système :
+
+Lorsqu'un client effectue un dépôt, son solde augmente normalement.
+
+Mais lorsqu'il effectue un retrait, le système semble enregistrer la transaction sans diminuer correctement le solde actuel du compte client.
+
+Exemple concret :
+
+- Solde initial : 0 HTG.
+- Dépôt : 50 000 HTG.
+- Solde après dépôt : 50 000 HTG.
+- Retrait : 30 000 HTG.
+- Solde attendu après retrait : 20 000 HTG.
+
+Résultat actuellement constaté : le retrait est enregistré, mais le solde ne diminue pas correctement.
+
+**Ce comportement doit être identifié et corrigé à la source, pas seulement masqué dans l'interface.**
+
+## 1.2. Analyse technique obligatoire
+
+Examine intégralement le fonctionnement des retraits.
+
+Inspecte notamment :
+
+- Le formulaire de retrait.
+- Les événements JavaScript déclenchant le retrait.
+- La fonction qui transmet les données à Supabase.
+- Le nom et la définition exacte de la RPC utilisée.
+- Les paramètres envoyés à la RPC.
+- La table contenant les comptes clients.
+- La table contenant les transactions.
+- La colonne représentant le solde actuel.
+- Les éventuels triggers PostgreSQL.
+- Les règles RLS.
+- Les fonctions de calcul des soldes.
+- Les rapports financiers.
+- Les éventuels mécanismes de synchronisation hors ligne et en ligne.
+
+Recherche notamment les anomalies suivantes :
+
+1. Transaction enregistrée sans mise à jour du solde.
+2. Mise à jour effectuée sur le mauvais compte.
+3. Mauvais identifiant de compte transmis.
+4. Mauvais `entreprise_id`.
+5. Fonction SQL qui enregistre un retrait sans modifier le solde.
+6. Erreur silencieuse dans une requête Supabase.
+7. Problème de synchronisation entre les tables.
+8. Trigger manquant ou incorrect.
+9. Calcul du solde fondé sur les dépôts sans soustraire les retraits.
+10. Solde affiché provenant d'une ancienne valeur en cache.
+11. Écrasement d'une mise à jour par une autre opération.
+12. Transaction financière exécutée partiellement.
+13. Erreur de concurrence lorsque plusieurs agents effectuent des opérations simultanément.
+
+Ne suppose pas que la cause est connue avant d'avoir examiné les véritables fichiers et les définitions SQL.
+
+## 1.3. Règle financière obligatoire
+
+Pour un compte d'épargne classique, le solde doit être cohérent avec toutes les opérations financières validées.
+
+Principe :
+
+SOLDE ACTUEL = SOLDE INITIAL + TOTAL DES DÉPÔTS VALIDÉS - TOTAL DES RETRAITS VALIDÉS + AUTRES AJUSTEMENTS FINANCIERS VALIDÉS.
+
+Les opérations annulées, rejetées ou en attente ne doivent pas être intégrées comme des opérations définitivement exécutées.
+
+Si AYIFIN utilise un système de grand livre comptable ou une autre architecture financière, respecte son modèle réel et garantis que le solde présenté correspond aux écritures comptables validées.
+
+Exemple de vérification :
+
+| Opération | Montant | Solde |
+|---|---:|---:|
+| Solde initial | 0 HTG | 0 HTG |
+| Dépôt | +50 000 HTG | 50 000 HTG |
+| Retrait | -30 000 HTG | 20 000 HTG |
+| Dépôt | +10 000 HTG | 30 000 HTG |
+| Retrait | -5 000 HTG | 25 000 HTG |
+
+Le solde final attendu est exactement de 25 000 HTG.
+
+---
+
+# PARTIE 2 — CORRECTION FINANCIÈRE ROBUSTE ET ATOMIQUE
+
+La correction doit être effectuée au niveau de la base de données, dans la logique transactionnelle appropriée.
+
+## 2.1. Transactions SQL atomiques
+
+Les opérations financières doivent être exécutées de façon atomique.
+
+Un retrait doit réaliser, dans une seule transaction SQL :
+
+1. Vérification de l'identité de l'utilisateur.
+2. Vérification de son rôle et de ses autorisations.
+3. Vérification de l'appartenance du compte à la bonne entreprise.
+4. Verrouillage ou contrôle concurrentiel du compte.
+5. Lecture du solde réellement disponible.
+6. Vérification du montant demandé.
+7. Vérification de la disponibilité des fonds.
+8. Enregistrement du retrait.
+9. Mise à jour du solde ou des écritures comptables selon l'architecture existante.
+10. Enregistrement de l'identité de l'agent.
+11. Enregistrement de la date et de l'heure.
+12. Validation complète de la transaction.
+
+Si une seule étape échoue, toute l'opération doit être annulée.
+
+Il ne faut jamais avoir un retrait enregistré alors que la mise à jour correspondante du solde a échoué.
+
+## 2.2. Protection contre les doubles retraits
+
+Empêcher :
+
+- Le double clic sur le bouton de retrait.
+- L'envoi multiple de la même requête.
+- La répétition d'une opération après un délai réseau.
+- Les doubles transactions causées par une actualisation de page.
+- Les conflits entre plusieurs agents travaillant simultanément sur le même compte.
+
+Mettre en place une stratégie d'idempotence avec un identifiant unique d'opération lorsque cela est nécessaire.
+
+Une même demande ne doit jamais entraîner deux débits.
+
+## 2.3. Protection contre les soldes négatifs
+
+Il est absolument interdit de permettre un retrait supérieur au solde disponible.
+
+Exemple :
+
+Solde disponible : 20 000 HTG.
+
+Retrait demandé : 25 000 HTG.
+
+Résultat obligatoire :
+
+- Retrait refusé.
+- Aucun débit.
+- Aucune transaction validée.
+- Solde inchangé.
+- Message explicatif affiché à l'agent.
+
+Ne te contente pas de vérifier le solde dans JavaScript. La vérification doit également être faite dans PostgreSQL, au moment de l'opération, en tenant compte des transactions concurrentes.
+
+## 2.4. Précision des calculs monétaires
+
+Examiner toutes les colonnes financières.
+
+Utiliser des types numériques adaptés aux montants monétaires, tels que `NUMERIC`, avec une précision et une échelle appropriées.
+
+Éviter les calculs monétaires en virgule flottante JavaScript lorsque ceux-ci peuvent introduire des erreurs d'arrondi.
+
+Vérifier les conversions HTG, les arrondis et les comparaisons.
+
+Les résultats financiers doivent être exacts au niveau de la plus petite unité monétaire prise en charge.
+
+---
+
+# PARTIE 3 — AUDIT FINANCIER GLOBAL DE TOUT AYIFIN
+
+Ne te limite surtout pas au bug des retraits.
+
+Examine toutes les fonctions qui manipulent des montants et des soldes.
+
+## 3.1. Comptes d'épargne
+
+Vérifier :
+
+- Création des comptes.
+- Dépôts.
+- Retraits.
+- Soldes actuels.
+- Historique des mouvements.
+- Soldes initiaux.
+- Frais éventuels.
+- Intérêts éventuels.
+- Fermeture des comptes.
+- Réouverture des comptes.
+- États des comptes.
+- Rapports individuels et collectifs.
+
+Garantir que le solde du compte correspond aux opérations financières validées.
+
+## 3.2. Dépôts
+
+Vérifier :
+
+- Que chaque dépôt validé augmente le bon compte.
+- Qu'un dépôt en attente n'augmente pas prématurément le solde.
+- Qu'un dépôt rejeté ne modifie pas le solde.
+- Qu'une opération ne puisse pas être comptabilisée deux fois.
+- Que l'historique et le solde restent cohérents.
+- Que l'annulation d'un dépôt utilise une procédure traçable et autorisée.
+
+## 3.3. Retraits
+
+Vérifier :
+
+- Que chaque retrait validé diminue le bon compte.
+- Que le montant débité est exactement le montant autorisé.
+- Que les frais éventuels sont traités correctement.
+- Que le solde ne devient jamais négatif sans mécanisme expressément autorisé.
+- Que le retrait est visible dans l'historique.
+- Que le rapport journalier reflète le retrait.
+- Que la caisse est correctement mise à jour.
+- Que les erreurs réseau ne produisent pas de transactions partielles.
+
+## 3.4. Crédits et prêts
+
+Examiner les calculs de crédit de bout en bout.
+
+Vérifier :
+
+- Montant initial du prêt.
+- Taux d'intérêt.
+- Type de taux réellement utilisé.
+- Durée.
+- Périodicité des remboursements.
+- Montant des échéances.
+- Capital restant dû.
+- Intérêts dus.
+- Intérêts payés.
+- Retards.
+- Pénalités éventuelles.
+- Solde du prêt.
+- État du crédit.
+- Clôture du crédit.
+
+Conserver impérativement les règles métier existantes :
+
+- Seul l'ADMIN autorisé peut approuver ou rejeter les demandes de prêt.
+- Un client en retard ne doit pas recevoir un nouveau prêt si les règles existantes l'interdisent.
+- Les remboursements doivent affecter les intérêts avant le principal, conformément à la règle actuelle d'AYIFIN.
+- Les paiements excédentaires doivent être refusés lorsque le modèle métier actuel l'exige.
+- Toute modification du capital ou des intérêts doit être traçable.
+
+Ne change pas arbitrairement les méthodes de calcul des crédits existantes.
+
+## 3.5. Remboursements
+
+Vérifier :
+
+- Le montant payé.
+- La répartition entre intérêts et capital.
+- Le capital restant.
+- Les échéances.
+- Les paiements partiels.
+- Les paiements complets.
+- Les remboursements en retard.
+- Les paiements en avance.
+- Les soldes après remboursement.
+- Les rapports de remboursement.
+
+Un remboursement ne doit jamais être enregistré sans que les soldes correspondants soient correctement actualisés.
+
+## 3.6. Caisse
+
+Effectuer un audit complet de la gestion de caisse.
+
+Vérifier :
+
+- Solde initial de caisse.
+- Entrées.
+- Sorties.
+- Dépôts reçus.
+- Retraits payés.
+- Remboursements reçus.
+- Décaissements de crédits.
+- Frais et commissions.
+- Ajustements autorisés.
+- Solde théorique.
+- Solde physique déclaré.
+- Écart de caisse.
+- Fermeture journalière.
+
+S'assurer que les mouvements de caisse et les mouvements des comptes clients sont cohérents, sans compter deux fois une même opération.
+
+## 3.7. Rapports financiers et tableaux de bord
+
+Examiner les calculs dans :
+
+- Tableau de bord ADMIN.
+- Tableau de bord AGENT.
+- Tableau de bord SUPERADMIN lorsque des agrégats financiers y sont affichés.
+- Rapports de dépôts.
+- Rapports de retraits.
+- Rapports de caisse.
+- Rapports de crédits.
+- Rapports de remboursements.
+- Rapports journaliers.
+- Rapports mensuels.
+- Rapports annuels.
+- Soldes par client.
+- Soldes par institution.
+
+Un rapport ne doit pas utiliser une formule différente de celle utilisée par les opérations financières réelles.
+
+Les mêmes données validées doivent produire les mêmes totaux dans les différents écrans et exports.
+
+---
+
+# PARTIE 4 — PRÉSERVATION ABSOLUE DES DONNÉES EXISTANTES
+
+Cette exigence est NON NÉGOCIABLE.
+
+AYIFIN contient déjà les informations financières et personnelles de plusieurs institutions.
+
+Il est strictement interdit de perdre, réinitialiser, supprimer ou remplacer les données existantes.
+
+Tu dois conserver intégralement :
+
+- Tous les utilisateurs.
+- Toutes les institutions.
+- Tous les clients.
+- Tous les comptes.
+- Tous les dépôts.
+- Tous les retraits.
+- Tous les crédits.
+- Tous les remboursements.
+- Tous les historiques.
+- Toutes les transactions.
+- Tous les soldes enregistrés.
+- Tous les journaux.
+- Tous les documents.
+- Tous les paramètres.
+- Toutes les configurations existantes.
+
+INTERDICTIONS :
+
+- DROP TABLE.
+- DROP SCHEMA.
+- TRUNCATE.
+- DELETE massif.
+- Suppression des utilisateurs.
+- Suppression des comptes clients.
+- Suppression des transactions.
+- Suppression des historiques.
+- Réinitialisation de la base.
+- Reconstruction complète du schéma.
+- Remplacement des données existantes par des données de test.
+
+Ne jamais utiliser un ancien fichier `schema.sql` destructif pour corriger ce problème.
+
+## 4.1. Sauvegarde et protection avant intervention
+
+Avant toute correction :
+
+1. Examiner les possibilités de sauvegarde du projet Supabase.
+2. Vérifier si une sauvegarde récente est disponible.
+3. Demander une sauvegarde ou un point de restauration vérifiable avant une migration de production.
+4. Examiner les conséquences de chaque modification SQL.
+5. Préparer une migration additive et contrôlée.
+6. Prévoir une procédure de retour arrière lorsque cela est possible sans supprimer les données financières.
+
+Si une sauvegarde vérifiable n'est pas disponible, signaler le risque et ne pas exécuter de modification destructive ou de correction de masse.
+
+## 4.2. Historique financier immuable
+
+Ne jamais modifier silencieusement l'historique des transactions pour faire correspondre artificiellement les soldes.
+
+Si des transactions passées sont incorrectes :
+
+- Identifier les comptes concernés.
+- Identifier les opérations concernées.
+- Calculer les écarts.
+- Produire un rapport d'anomalies.
+- Proposer des écritures correctives traçables.
+- Prévoir une validation humaine avant toute correction de masse.
+
+Les corrections financières doivent conserver une trace de la situation antérieure, de la correction et de son motif.
+
+Ne modifie jamais automatiquement les soldes historiques de tous les clients.
+
+---
+
+# PARTIE 5 — AUDIT DES ANOMALIES FINANCIÈRES EXISTANTES
+
+Je veux que tu recherches activement les autres problèmes potentiels.
+
+Exemples :
+
+1. Dépôts comptabilisés deux fois.
+2. Retraits non débités.
+3. Retraits débités deux fois.
+4. Soldes incorrects.
+5. Transactions sans compte associé.
+6. Transactions associées à la mauvaise institution.
+7. Montants incohérents.
+8. Remboursements incorrectement répartis.
+9. Intérêts calculés incorrectement.
+10. Crédits clôturés avec un solde restant.
+11. Comptes avec un solde négatif non autorisé.
+12. Soldes de comptes différents des historiques.
+13. Transactions enregistrées sans mise à jour des rapports.
+14. Rapports qui ne correspondent pas aux transactions.
+15. Opérations en attente comptabilisées prématurément.
+16. Écritures orphelines.
+17. Problèmes d'arrondi.
+18. Erreurs de synchronisation.
+19. Problèmes de concurrence.
+20. Transactions partiellement exécutées.
+
+Créer un audit automatisé permettant de détecter les incohérences.
+
+Le rapport doit pouvoir identifier les comptes nécessitant une vérification.
+
+**Ne corrige pas automatiquement toutes les anomalies historiques.** Identifie-les, quantifie-les et présente les corrections proposées avant leur application.
+
+---
+
+# PARTIE 6 — RAPPROCHEMENT AUTOMATIQUE DES SOLDES
+
+Ajouter un mécanisme de contrôle financier permettant de comparer :
+
+- Solde enregistré dans le compte.
+- Solde recalculé à partir du grand livre ou des mouvements validés.
+- Total des dépôts.
+- Total des retraits.
+- Total des ajustements autorisés.
+- Montant des éventuelles opérations en attente.
+
+Pour chaque compte, déterminer :
+
+- Si le solde est cohérent.
+- Si un écart existe.
+- Le montant de l'écart.
+- Le nombre d'opérations examinées.
+- La date du dernier contrôle.
+
+Créer une interface d'audit avec les états :
+
+- Conforme.
+- Écart détecté.
+- Vérification nécessaire.
+- Données insuffisantes.
+
+Le rapprochement doit respecter le modèle comptable réel d'AYIFIN.
+
+Ne pas utiliser une formule simplifiée si les règles du compte comportent des intérêts, frais ou écritures spécifiques.
+
+Prévoir une vérification par institution et une vue globale réservée au SUPERADMIN.
+
+---
+
+# PARTIE 7 — MESSAGE OFFICIEL AUX INSTITUTIONS PENDANT 24 HEURES
+
+Après avoir réellement corrigé le bug des retraits, tester la correction et vérifier qu'elle est déployée, ajouter une fonctionnalité permettant au SUPERADMIN de publier une annonce temporaire à toutes les entreprises concernées.
+
+Le message doit apparaître dans les espaces ADMIN et AGENT des institutions.
+
+Texte à utiliser :
+
+**AVIS IMPORTANT — CORRECTION D'UN INCIDENT FINANCIER**
+
+Chers partenaires,
+
+Nous vous informons qu'un dysfonctionnement technique affectant la mise à jour du solde des comptes clients après certaines opérations de retrait a été identifié et corrigé par notre équipe technique.
+
+Une mise à jour corrective a été apportée afin de renforcer la fiabilité du traitement des retraits et la cohérence des soldes des comptes.
+
+Nous vous invitons à vérifier les soldes et les opérations récentes de vos clients et à signaler à l'administration toute différence constatée.
+
+La sécurité des données, l'exactitude des opérations financières et la confiance de nos institutions partenaires constituent nos priorités.
+
+Nous vous remercions de votre compréhension et de votre confiance.
+
+**L'administration AYIFIN – Ayiti Finans**
+
+## 7.1. Fonctionnement du message
+
+Créer un système d'annonce temporaire administrable par le SUPERADMIN.
+
+Le message doit :
+
+- Être publié par le SUPERADMIN.
+- Être visible dans les espaces des entreprises concernées.
+- Être clairement identifié comme une annonce importante.
+- Afficher la date de publication.
+- Afficher la date d'expiration.
+- Rester visible pendant 24 heures à compter de sa publication.
+- Disparaître automatiquement après 24 heures.
+- Ne pas être supprimé de l'historique des annonces.
+- Être enregistré dans Supabase.
+- Être synchronisé entre les différents appareils.
+- Être visible sur ordinateur et téléphone.
+
+L'expiration doit être calculée côté serveur en utilisant une date fiable, pas uniquement un minuteur JavaScript local.
+
+Ajouter un bouton de publication dans le SUPERADMIN, avec confirmation avant diffusion.
+
+Ne publie jamais automatiquement l'annonce avant que la correction ait été réellement vérifiée et déployée.
+
+Si le bug n'est pas encore corrigé, afficher un statut de préparation et ne pas diffuser le message annonçant une correction terminée.
+
+---
+
+# PARTIE 8 — TESTS FINANCIERS OBLIGATOIRES
+
+Créer et exécuter des tests automatisés.
+
+Les tests doivent utiliser une base ou des comptes de test isolés, jamais les véritables comptes clients de production.
+
+## TEST 1 — Dépôt et retrait simples
+
+Solde initial : 0 HTG.
+
+Dépôt : 50 000 HTG.
+
+Résultat attendu : 50 000 HTG.
+
+Retrait : 30 000 HTG.
+
+Résultat attendu : 20 000 HTG.
+
+## TEST 2 — Retrait du solde complet
+
+Solde : 50 000 HTG.
+
+Retrait : 50 000 HTG.
+
+Résultat attendu : 0 HTG.
+
+## TEST 3 — Retrait supérieur au solde
+
+Solde : 20 000 HTG.
+
+Retrait demandé : 25 000 HTG.
+
+Résultat attendu : opération refusée, solde inchangé.
+
+## TEST 4 — Double clic
+
+Solde : 50 000 HTG.
+
+Demande de retrait : 10 000 HTG.
+
+Simuler deux soumissions identiques.
+
+Résultat attendu : un seul retrait validé, solde final de 40 000 HTG.
+
+## TEST 5 — Deux agents simultanés
+
+Solde : 50 000 HTG.
+
+Deux agents tentent simultanément de retirer 30 000 HTG.
+
+Résultat attendu : une seule opération peut être acceptée si les deux opérations ne peuvent pas être financées ensemble.
+
+Solde final : 20 000 HTG.
+
+## TEST 6 — Erreur réseau
+
+Simuler une interruption réseau pendant une opération.
+
+Résultat attendu : aucune transaction partielle et aucune double comptabilisation lors d'une nouvelle tentative.
+
+## TEST 7 — Isolation des entreprises
+
+Vérifier qu'un agent d'une institution ne peut pas effectuer de retrait sur le compte d'une autre institution.
+
+## TEST 8 — Cohérence des rapports
+
+Après plusieurs dépôts et retraits, comparer :
+
+- Le solde du compte.
+- L'historique.
+- Les rapports.
+- Les mouvements de caisse.
+- Les totaux journaliers.
+
+Tous les résultats doivent être cohérents selon les règles comptables de l'application.
+
+## TEST 9 — Remboursements
+
+Vérifier les remboursements partiels, complets, en retard et anticipés.
+
+## TEST 10 — Conservation des données
+
+Vérifier qu'aucun compte, client, historique ou mouvement financier existant n'a été supprimé ou remplacé par les modifications.
+
+Tous les tests doivent être documentés avec leur résultat réel.
+
+---
+
+# PARTIE 9 — PROTECTION DES AUTORISATIONS ET DES RÔLES
+
+Conserver strictement les rôles existants :
+
+SUPERADMIN :
+- Supervision globale des institutions.
+- Audit financier global.
+- Publication des annonces.
+- Gestion des fonctionnalités globales.
+
+ADMIN :
+- Gestion de son institution.
+- Approbation ou rejet des prêts selon les permissions actuelles.
+- Consultation des rapports autorisés.
+
+AGENT :
+- Opérations sur les clients et comptes selon les permissions existantes.
+
+CAISSIER :
+- Opérations de caisse selon les permissions existantes.
+
+Ne pas élargir les permissions des rôles pour résoudre le problème des retraits.
+
+Les contrôles d'autorisation doivent rester appliqués côté serveur et dans les politiques RLS.
+
+---
+
+# PARTIE 10 — CONTRAINTES TECHNIQUES ET COMPATIBILITÉ
+
+Conserver l'architecture actuelle :
+
+- HTML.
+- CSS.
+- JavaScript.
+- Supabase.
+- GitHub Pages.
+- Authentification existante.
+- Application multi-entreprises.
+
+Conserver les fichiers existants et les modifier uniquement si nécessaire :
+
+- `index.html`
+- `app.js`
+- `supabase.js`
+- `style.css`
+- `sw.js`
+- `manifest.json`
+- `schema.sql`
+
+Tu peux ajouter de nouveaux fichiers si cela est nécessaire.
+
+Les opérations financières doivent continuer à utiliser les RPC atomiques et sécurisées du projet, en adaptant leur logique après vérification de leurs définitions réelles.
+
+Ne crée pas de deuxième logique financière parallèle.
+
+Ne déplace pas les opérations vers un stockage local pour contourner Supabase.
+
+Ne rends pas `server.js`, Express ou une API Node obligatoire pour GitHub Pages.
+
+Ne mets aucune clé secrète dans les fichiers publics.
+
+---
+
+# PARTIE 11 — LIVRABLES OBLIGATOIRES
+
+À la fin de la mission, fournir les éléments suivants :
+
+## A. Rapport d'audit
+
+Présenter :
+
+- Le problème initial.
+- La cause exacte du bug des retraits.
+- Les fichiers concernés.
+- Les fonctions SQL concernées.
+- Les autres anomalies découvertes.
+- Les risques financiers identifiés.
+- Les corrections proposées.
+
+## B. Fichiers corrigés
+
+Fournir les fichiers complets réellement modifiés, pas seulement des extraits ou des exemples.
+
+Ne remplace pas inutilement les fichiers entiers.
+
+## C. Migration SQL
+
+Créer un fichier unique :
+
+`AYIFIN_FINANCIAL_INTEGRITY_FIX.sql`
+
+Ce fichier doit contenir toutes les modifications SQL nécessaires à la correction, après inspection de la structure existante.
+
+Il doit être :
+
+- Non destructif.
+- Adapté au véritable schéma.
+- Idempotent lorsque possible.
+- Compatible avec les données existantes.
+- Documenté.
+- Vérifiable avant exécution.
+
+Ne jamais inclure une suppression ou une réinitialisation de données pour faire fonctionner la correction.
+
+Si une fonction RPC existante doit être modifiée, examiner précisément son usage et ses dépendances, préserver son contrat d'appel et documenter le changement. Ne pas remplacer une fonction existante à l'aveugle.
+
+## D. Rapport de tests
+
+Présenter une matrice indiquant :
+
+- Test.
+- Résultat attendu.
+- Résultat obtenu.
+- Statut : réussi, échoué ou non exécuté.
+- Commentaire.
+
+## E. Instructions de déploiement
+
+Expliquer précisément :
+
+1. Les fichiers à remplacer.
+2. Le fichier SQL à vérifier.
+3. Les commandes ou actions nécessaires pour déployer les éventuelles Edge Functions.
+4. Les vérifications à effectuer dans Supabase.
+5. Les tests à réaliser après déploiement.
+6. La manière de contrôler les comptes concernés.
+
+Ne prétends pas avoir exécuté une migration Supabase si tu ne l'as pas réellement exécutée.
+
+---
+
+# PARTIE 12 — MODE D'EXÉCUTION ET PRÉSERVATION DU PROJET
+
+Travaille directement sur les fichiers du projet AYIFIN actuellement disponibles dans Google AI Studio.
+
+Ne tente pas de synchroniser, modifier ou pousser le dépôt GitHub.
+
+Je récupérerai les fichiers et effectuerai moi-même le push sur GitHub.
+
+Tu dois travailler dans cet ordre :
+
+1. Audit du code.
+2. Audit des fonctions SQL.
+3. Identification de la cause du bug.
+4. Audit des autres opérations financières.
+5. Préparation des corrections.
+6. Tests sur environnement isolé.
+7. Vérification des migrations.
+8. Préparation du message officiel de 24 heures.
+9. Rapport final.
+
+Si une information nécessaire manque, identifie précisément la dépendance au lieu d'inventer une table, une colonne ou une fonction.
+
+Si tu découvres d'autres problèmes financiers, ne les ignore pas : documente-les et corrige ceux dont la solution est suffisamment vérifiée et sûre.
+
+Pour les corrections historiques impliquant de véritables soldes clients, prépare un rapport et demande une validation humaine avant toute écriture corrective en masse.
+
+---
+
+# INSTRUCTION FINALE : PRIORITÉ ABSOLUE À L'EXACTITUDE FINANCIÈRE
+
+Je ne demande pas une simple modification visuelle.
+
+Je demande une correction profonde du système financier AYIFIN.
+
+Le retrait doit réellement diminuer le solde du compte client.
+
+Les dépôts doivent augmenter le solde une seule fois.
+
+Les remboursements doivent réduire correctement le capital et les intérêts dus.
+
+Les mouvements de caisse doivent être cohérents.
+
+Les rapports doivent présenter des chiffres exacts.
+
+Les institutions doivent être isolées.
+
+Les données historiques doivent être conservées.
+
+**Aucune opération financière ne doit être considérée comme réussie si la transaction SQL correspondante n'a pas été validée.**
+
+Ne sacrifie jamais la conservation des données pour accélérer la correction.
+
+Commence immédiatement par examiner le code réel et les fonctions SQL existantes. Identifie la cause précise avant de modifier quoi que ce soit.
+
+**OBJECTIF FINAL : FAIRE D'AYIFIN UNE PLATEFORME DE MICROFINANCE FIABLE, PRÉCISE, SÉCURISÉE ET PROFESSIONNELLE, DANS LAQUELLE CHAQUE GOURDE EST COMPTABILISÉE CORRECTEMENT.**

@@ -8,6 +8,7 @@ import {
   paginateList,
   SA_PRO_MODULES,
 } from './sa-pro-logic.js';
+import { OFFICIAL_24H_INCIDENT_NOTICE, RECON_LABELS, RECON_STATUS } from './reconciliation.js';
 import { empty, esc, fd, fdt, ico, money, statutBadge, today } from './utils.js';
 
 function entName(SA, entId) {
@@ -28,16 +29,33 @@ function sevBadge(v) {
   return `<span class="badge ${cls}">${esc(k)}</span>`;
 }
 
-export function renderTenantNoticesBanner(notices) {
+export function renderTenantNoticesBanner(notices, userRole = '') {
   if (!notices) return '';
   const items = [];
+  const refNowMs = notices.server_now ? new Date(notices.server_now).getTime() : Date.now();
   if (notices.maintenance) {
     const m = notices.maintenance;
     items.push(`<div class="alert danger"><b>Maintenance plateforme en cours — ${esc(m.titre)}</b>${m.notes ? `<br>${esc(m.notes)}` : ''}${m.fin_prevue ? `<small>Fin prévue : ${fdt(m.fin_prevue)}</small>` : ''}</div>`);
   }
-  for (const a of (notices.announcements || []).slice(0, 3)) {
+  const activeAnnouncements = (notices.announcements || []).filter(a => {
+    if (Array.isArray(a.target_roles) && userRole && !a.target_roles.includes(userRole)) return false;
+    if (a.expires_at) {
+      const expMs = new Date(a.expires_at).getTime();
+      if (!Number.isNaN(expMs) && expMs <= refNowMs) return false;
+    }
+    return true;
+  });
+  for (const a of activeAnnouncements.slice(0, 3)) {
+    const isImp = Boolean(a.is_important || a.type_message === 'ALERTE');
     const cls = a.type_message === 'ALERTE' || a.type_message === 'MAINTENANCE' ? 'warning' : 'success';
-    items.push(`<div class="alert ${cls}"><b>${esc(a.type_message)} — ${esc(a.titre)}</b><br>${esc(a.contenu)}</div>`);
+    items.push(`<div class="alert ${cls}" style="line-height:1.45">
+      <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:6px">
+        ${isImp ? '<span class="badge red">ANNONCE IMPORTANTE</span>' : `<span class="badge">${esc(a.type_message)}</span>`}
+        <b>${esc(a.titre)}</b>
+      </div>
+      <div style="white-space:pre-line">${esc(a.contenu)}</div>
+      <small style="display:block;margin-top:8px;opacity:0.85">Publié le ${fdt(a.created_at)}${a.expires_at ? ` · Expire automatiquement le ${fdt(a.expires_at)}` : ''}</small>
+    </div>`);
   }
   return items.join('');
 }
@@ -457,26 +475,121 @@ function renderFlagsTab(saPro, SA) {
     </div>`).join('') || empty('Aucun historique')}`;
 }
 
+function renderIntegrityTab(saPro, SA) {
+  const st = saPro.integrityStatus || {};
+  const rec = saPro.globalReconciliation || null;
+  const anom = saPro.globalAnomalies || null;
+  const fEnt = saPro.reconEnt || '';
+  const fStat = saPro.reconStatut || 'TOUS';
+  const comptes = (rec?.comptes || []).filter(r => (!fEnt || r.entreprise_id === fEnt) && (fStat === 'TOUS' || r.statut_rapprochement === fStat));
+  const anomalies = (anom?.anomalies || []).filter(a => !fEnt || a.entreprise_id === fEnt);
+  const badgeCls = s => ({
+    [RECON_STATUS.CONFORME]: 'green',
+    [RECON_STATUS.ECART_DETECTE]: 'red',
+    [RECON_STATUS.VERIFICATION_NECESSAIRE]: 'or',
+    [RECON_STATUS.DONNEES_INSUFFISANTES]: '',
+  }[s] || '');
+
+  return `
+    ${st.fix_deployed
+      ? `<div class="alert success"><b>Correctif d'intégrité financière ACTIF en base Supabase :</b> garde-fou <code>trg_comptes_guard</code> corrigé, retrait atomique verrouillé et idempotence serveur vérifiés (${fdt(st.checked_at)}).</div>`
+      : `<div class="alert danger"><b>Statut : EN ATTENTE DE DÉPLOIEMENT SQL</b> — Exécutez <code>AYIFIN_FINANCIAL_INTEGRITY_FIX.sql</code> dans <b>Supabase → SQL Editor</b>, puis cliquez sur « Actualiser » pour activer le rapprochement serveur et débloquer l'avis officiel 24h.</div>`}
+
+    ${rec ? `<div class="kpi">
+      <div class="card"><small>Comptes audités (global)</small><b class="n">${rec.total_comptes}</b><small>Dernier contrôle : ${fdt(rec.checked_at)}</small></div>
+      <div class="card"><small>Conformes</small><b class="n green">${rec.conformes}</b></div>
+      <div class="card"><small>Écarts détectés</small><b class="n ${rec.ecarts ? 'red' : 'green'}">${rec.ecarts}</b><small>Écart cumulé : ${money(rec.total_ecart_absolu)}</small></div>
+      <div class="card"><small>Vérif. / Données insuf.</small><b class="n ${(rec.verifications + rec.insuffisants) ? 'or' : 'green'}">${rec.verifications} / ${rec.insuffisants}</b></div>
+    </div>` : ''}
+
+    ${anom ? (anomalies.length
+      ? `<div class="card">
+          <h3 style="margin-top:0">Audit global des anomalies financières (${anomalies.length})</h3>
+          <small style="margin-bottom:8px">Audit en lecture seule : aucune écriture historique n'est modifiée automatiquement.</small>
+          ${anomalies.slice(0, 25).map(a => `<div class="row">
+            <div><b>${esc(a.categorie)}</b>${sevBadge(a.severite)}<span class="badge">${esc(entName(SA, a.entreprise_id))}</span><small style="color:var(--tx)">${esc(a.message)}</small></div>
+          </div>`).join('')}
+        </div>`
+      : '<div class="alert success">Aucune anomalie structurelle détectée sur les comptes, prêts et doublons dans les institutions.</div>') : ''}
+
+    <div class="card">
+      <div class="bar">
+        <h3 style="margin:0;flex:1">Rapprochement global des soldes (${comptes.length})</h3>
+        <select data-saprof="reconEnt" style="max-width:220px">
+          <option value="">Toutes les institutions</option>
+          ${(SA.entreprises || []).map(e => `<option value="${esc(e.id)}" ${fEnt === e.id ? 'selected' : ''}>${esc(e.nom)}</option>`).join('')}
+        </select>
+        <select data-saprof="reconStatut" style="max-width:220px">
+          <option value="TOUS" ${fStat === 'TOUS' ? 'selected' : ''}>Tous les états</option>
+          ${Object.entries(RECON_LABELS).map(([k, l]) => `<option value="${k}" ${fStat === k ? 'selected' : ''}>${esc(l)}</option>`).join('')}
+        </select>
+        <button type="button" class="btn alt sm" data-a="sapro_reconcsv" ${!rec ? 'disabled' : ''}>${ico('download', 15)} Export CSV</button>
+      </div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Institution</th><th>Compte</th><th>Client</th><th>État</th><th class="num">Dépôts</th><th class="num">Retraits</th><th class="num">Attendu</th><th class="num">Enregistré</th><th class="num">Écart</th><th class="num">Ops</th><th>Validation</th></tr></thead>
+        <tbody>
+          ${comptes.slice(0, 120).map(r => `<tr>
+            <td>${esc(r.entreprise_nom || entName(SA, r.entreprise_id))}</td>
+            <td><b>${esc(r.numero_compte_interne)}</b></td>
+            <td>${esc(r.client_nom || '?')}</td>
+            <td><span class="badge ${badgeCls(r.statut_rapprochement)}">${esc(RECON_LABELS[r.statut_rapprochement] || r.statut_rapprochement)}</span></td>
+            <td class="num">${r2Display(r.total_depots)}</td>
+            <td class="num">${r2Display(r.total_retraits)}</td>
+            <td class="num"><b>${r2Display(r.solde_attendu_mouvements)}</b></td>
+            <td class="num">${r2Display(r.solde_enregistre)}</td>
+            <td class="num ${(+r.ecart || 0) === 0 ? 'green' : 'red'}"><b>${r2Display(r.ecart)}</b></td>
+            <td class="num">${r.ops_examinees}</td>
+            <td>${r.statut_rapprochement === RECON_STATUS.ECART_DETECTE ? `<button type="button" class="btn sm" data-a="reconadjust" data-id="${esc(r.compte_id)}" data-expected="${r.solde_attendu_mouvements}" data-num="${esc(r.numero_compte_interne)}">Corriger après validation</button>` : '—'}</td>
+          </tr>`).join('') || `<tr><td colspan="11">${rec ? 'Aucun compte correspondant' : 'Exécutez AYIFIN_FINANCIAL_INTEGRITY_FIX.sql pour activer le rapprochement serveur global.'}</td></tr>`}
+        </tbody>
+      </table></div>
+    </div>`;
+}
+
 function renderCommsTab(saPro) {
   const list = saPro.announcements || [];
+  const fixReady = Boolean(saPro.integrityStatus?.fix_deployed);
   return `
     <div class="alert warning">${esc(EXTERNAL_LIMITATIONS.pushEmailSms)}</div>
+    <div class="card">
+      <div class="dossier-section-head">
+        <div>
+          <h3 style="margin:0">Avis officiel 24h — Correction de l'incident des retraits</h3>
+          <small>Destinataires : espaces <b>ADMIN</b> et <b>AGENT</b> des institutions · Expiration automatique serveur : 24 heures après publication · Conservé dans l'historique.</small>
+        </div>
+        <span class="badge ${fixReady ? 'green' : 'red'}">${fixReady ? 'CORRECTIF DÉPLOYÉ ET VÉRIFIÉ' : 'EN ATTENTE DE DÉPLOIEMENT SQL'}</span>
+      </div>
+      ${fixReady
+        ? `<div class="alert success">Le correctif SQL est vérifié actif dans Supabase. Vous pouvez publier l'avis officiel après confirmation.</div>`
+        : `<div class="alert danger"><b>Publication bloquée :</b> la diffusion automatique est désactivée tant que <code>AYIFIN_FINANCIAL_INTEGRITY_FIX.sql</code> n'est pas déployé et vérifié dans Supabase.</div>`}
+      <div class="sapro-msg" style="margin-bottom:10px">
+        <b>${esc(OFFICIAL_24H_INCIDENT_NOTICE.titre)}</b>
+        <div style="white-space:pre-line;margin-top:6px;font-size:0.88rem">${esc(OFFICIAL_24H_INCIDENT_NOTICE.contenu)}</div>
+      </div>
+      <div class="acts" style="margin:0">
+        <button type="button" class="btn" data-a="sapro_publish24h" ${!fixReady ? 'disabled' : ''}>Publier l'avis officiel 24h (ADMIN &amp; AGENT)</button>
+      </div>
+    </div>
+
     <div class="bar">
       <b style="flex:1">${list.filter(a => a.actif).length} annonce(s) active(s)</b>
       <button type="button" class="btn" data-a="sapro_annnew">+ Publier une annonce</button>
     </div>
 
-    ${list.map(a => `<div class="row wrap">
+    ${list.map(a => {
+      const expired = a.expires_at && new Date(a.expires_at).getTime() <= Date.now();
+      return `<div class="row wrap">
       <div style="flex:1;min-width:240px">
-        <b>${esc(a.titre)}</b>${sevBadge(a.type_message)}${statutBadge(a.actif ? 'ACTIF' : 'SUSPENDU')}
-        <span class="badge">${esc(a.target_scope)}${a.target_plan ? ` · ${esc(a.target_plan)}` : ''}</span>
-        <small style="color:var(--tx)">${esc(a.contenu)}</small>
-        <small>Publié le ${fdt(a.created_at)}${a.expires_at ? ` · Expire le ${fd(a.expires_at)}` : ''}</small>
+        <b>${esc(a.titre)}</b>${a.is_important ? '<span class="badge red">IMPORTANT</span>' : ''}${sevBadge(a.type_message)}${statutBadge(a.actif && !expired ? 'ACTIF' : 'SUSPENDU')}
+        <span class="badge">${esc(a.target_scope)}${a.target_plan ? ` · ${esc(a.target_plan)}` : ''}${Array.isArray(a.target_roles) && a.target_roles.length < 3 ? ` · ${esc(a.target_roles.join(', '))}` : ''}</span>
+        <small style="color:var(--tx);white-space:pre-line">${esc(a.contenu)}</small>
+        <small>Publié le ${fdt(a.created_at)}${a.expires_at ? ` · ${expired ? 'Expiré le' : 'Expire le'} ${fdt(a.expires_at)}` : ''}</small>
       </div>
       <div class="acts" style="margin:0">
         <button type="button" class="btn sm ${a.actif ? 'del' : 'green'}" data-a="sapro_anntoggle" data-id="${esc(a.id)}" data-actif="${a.actif ? '0' : '1'}">${a.actif ? 'Désactiver' : 'Réactiver'}</button>
       </div>
-    </div>`).join('') || empty('Aucune annonce publiée')}`;
+    </div>`;
+    }).join('') || empty('Aucune annonce publiée')}`;
 }
 
 function renderMaintenanceTab(saPro) {
@@ -528,6 +641,7 @@ export function renderSaProView(saPro, SA, role, currentUid) {
   let body = '';
   if (tab === 'overview') body = renderOverviewTab(saPro, SA, td);
   else if (tab === 'health') body = renderHealthTab(saPro, SA);
+  else if (tab === 'integrity') body = renderIntegrityTab(saPro, SA);
   else if (tab === 'security') body = renderSecurityTab(saPro, SA, td);
   else if (tab === 'billing') body = renderBillingTab(saPro, SA);
   else if (tab === 'support') body = renderSupportTab(saPro, SA);

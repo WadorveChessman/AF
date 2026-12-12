@@ -4,6 +4,7 @@ import {
   normalizePhoneDigits,
   OPTIONAL_V8_CLIENT_COLUMNS,
 } from './clients-validation.js';
+import { r2 } from './finance.js';
 import {
   idbAddSyncLog,
   idbDeleteOutbox,
@@ -193,6 +194,7 @@ async function executeQueuedOp(op, dbSnapshot) {
       p_type: p.p_type,
       p_depot: p.p_depot,
       p_date: p.p_date,
+      p_op_uuid: op.uuid,
     });
     return { serverRef: id };
   }
@@ -205,7 +207,13 @@ async function executeQueuedOp(op, dbSnapshot) {
       throw err;
     }
     const desc = `${p.p_desc ? p.p_desc + ' ' : ''}${tag}`.trim();
-    await sbRpc('rpc_depot', { p_compte: p.p_compte, p_montant: p.p_montant, p_date: p.p_date, p_desc: desc });
+    await sbRpc('rpc_depot', {
+      p_compte: p.p_compte,
+      p_montant: r2(p.p_montant),
+      p_date: p.p_date,
+      p_desc: desc,
+      p_op_uuid: op.uuid,
+    });
     return { serverRef: tag };
   }
 
@@ -216,18 +224,31 @@ async function executeQueuedOp(op, dbSnapshot) {
       err.isConflict = true;
       throw err;
     }
-    if ((+p.p_montant || 0) > (+cp.solde || 0)) {
+    if (r2(p.p_montant || 0) > r2(cp.solde || 0)) {
       const err = new Error(`Conflit de solde : solde serveur (${cp.solde}) insuffisant pour retrait de ${p.p_montant}.`);
       err.isConflict = true;
       throw err;
     }
     const desc = `${p.p_desc ? p.p_desc + ' ' : ''}${tag}`.trim();
-    await sbRpc('rpc_retrait', { p_compte: p.p_compte, p_montant: p.p_montant, p_date: p.p_date, p_desc: desc });
+    try {
+      await sbRpc('rpc_retrait', {
+        p_compte: p.p_compte,
+        p_montant: r2(p.p_montant),
+        p_date: p.p_date,
+        p_desc: desc,
+        p_op_uuid: op.uuid,
+      });
+    } catch (rpcErr) {
+      if (/PGRST202|p_op_uuid|function .* does not exist/i.test(String(rpcErr?.code || '') + ' ' + String(rpcErr?.message || ''))) {
+        throw new Error('Migration SQL AYIFIN_FINANCIAL_INTEGRITY_FIX.sql requise sur Supabase pour sécuriser les retraits.');
+      }
+      throw rpcErr;
+    }
     return { serverRef: tag };
   }
 
   if (op.type === 'PRET_DEMANDE') {
-    const id = await sbRpc('rpc_creer_pret', p);
+    const id = await sbRpc('rpc_creer_pret', { ...p, p_op_uuid: op.uuid });
     return { serverRef: id };
   }
 
@@ -238,13 +259,19 @@ async function executeQueuedOp(op, dbSnapshot) {
       err.isConflict = true;
       throw err;
     }
-    if ((+p.p_montant || 0) > (+pr.solde_restant || 0)) {
+    if (r2(p.p_montant || 0) > r2(pr.solde_restant || 0)) {
       const err = new Error(`Conflit de solde prêt : reste dû sur serveur = ${pr.solde_restant}.`);
       err.isConflict = true;
       throw err;
     }
     const desc = `${p.p_desc ? p.p_desc + ' ' : ''}${tag}`.trim();
-    await sbRpc('rpc_payer_pret', { p_pret: p.p_pret, p_montant: p.p_montant, p_date: p.p_date, p_desc: desc });
+    await sbRpc('rpc_payer_pret', {
+      p_pret: p.p_pret,
+      p_montant: r2(p.p_montant),
+      p_date: p.p_date,
+      p_desc: desc,
+      p_op_uuid: op.uuid,
+    });
     return { serverRef: tag };
   }
 
